@@ -1,0 +1,10 @@
+*.pass
+*.keystore
+*token*.txt
+config.json
+data/
+__pycache__/
+*.db
+*.db.bak*
+*.log
+*.apk
