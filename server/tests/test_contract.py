@@ -345,8 +345,8 @@ def main():
         dvs0 = int(call(f"/api/player/{uuid}/home", {}, token)["player"]["dvs"])
         recv = envelope("mail recieve", call(f"/api/player/{uuid}/mail/recieve",
                                              {"ids": [mails[0]["id"]]}, token), ["items"])
-        check("mail recieve grants dvs", int(recv["player"]["dvs"]) == dvs0 + 7,
-              (dvs0, int(recv["player"]["dvs"])))
+        dvs1 = int(call(f"/api/player/{uuid}/home", {}, token)["player"]["dvs"])
+        check("mail recieve grants dvs", dvs1 == dvs0 + 7, (dvs0, dvs1))
         # auth + robustness
         try:
             call(f"/api/player/{uuid}/home", {}, "wrong-token")
@@ -468,7 +468,7 @@ def main():
         check("piece shop buy spends bronze ether and grants doller",
               coins_after[4] == coins[4] - 5
               and any(r["item_id"] == 3 and r["qty"] == 20000 for r in buy["ret"]["receivedItems"])
-              and buy["player"]["doller"] == doller_before + 20000, buy["ret"])
+              and call(f"/api/player/{uuid}/home", {}, token)["player"]["doller"] == doller_before + 20000, buy["ret"])
         shops2 = call(f"/api/player/{uuid}/piece_shops", {}, token)["ret"]["piece_shops"]
         check("piece shop remain decrements to 0",
               next(s for s in shops2 if s["id"] == 1)["remain"] == 0, shops2[:3])
@@ -545,7 +545,7 @@ def main():
             ["units", "items", "win"])
         check("break_limit wins at prob 1, raises limit_break_num, charges doller",
               lb["ret"]["win"] is True and lb["ret"]["units"][0]["limit_break_num"] == 1
-              and lb["player"]["doller"] == _doller0 - _lb1["doller_s3"], lb["ret"])
+              and call(f"/api/player/{uuid}/home", {}, token)["player"]["doller"] == _doller0 - _lb1["doller_s3"], lb["ret"])
         pr = envelope("unit/{cid}/promote", call(
             f"/api/player/{uuid}/unit/{_grow_unit_id}/promote", {"promote": [1]}, token),
             ["units", "items"])
