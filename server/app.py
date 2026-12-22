@@ -337,7 +337,7 @@ def piece_coin_balance(uuid, rarity):
 
 def player_obj(p):
     return {"uuid": p["uuid"], "token": p["token"] or "", "name": p["name"] or "", "hero_name": p["hero_name"] or "",
-            "level": p["level"], "exp": p["exp"], "stamina": p["stamina"], "recovery_time": 0,
+            "level": p["level"], "exp": p["exp"], "stamina": p["stamina"], "recovery_time": int(time.time()),
             "doller": p["doller"], "dvs": p["dvs"], "dvs_payment": 0,
             "partner_id": _col(p, "partner_id"), "partner_rank": _col(p, "partner_rank"),
             "supporter_id": _col(p, "supporter_id"), "supporter_equipment_id": _col(p, "supporter_equipment_id"),
@@ -783,7 +783,12 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             return {}
 
-    def resp(self, ret, player=None, code=200, err=None):
+    def resp(self, ret, player=None, code=200, err=None, ret_raw=False):
+        # ApiResponseBase.ret is a string in the client: official API sends
+        # ret as a JSON-encoded string. Sending an object breaks envelope
+        # deserialization and the client silently drops `player` (Lv1/0/0
+        # on home). Master is the exception: ApiResponseMasterBase.ret is
+        # an object, so /master/bundle passes ret_raw=True.
         # Quest-flow debug log (request body + ret only; no tokens logged).
         if "/quest" in self.path:
             try:
@@ -793,7 +798,8 @@ class Handler(BaseHTTPRequestHandler):
                             f"ret={json.dumps(ret, ensure_ascii=False)[:4000]}\n")
             except Exception:
                 pass
-        self.send_json({"status": err or status_ok(), "player": player_obj(player) if player else {}, "ret": ret}, code)
+        wire_ret = ret if (ret_raw or ret is None) else json.dumps(ret, ensure_ascii=False)
+        self.send_json({"status": err or status_ok(), "player": player_obj(player) if player else {}, "ret": wire_ret}, code)
 
     def gm_auth(self):
         token_file = os.path.join(DATA, "gm_admin_token.txt")
@@ -872,10 +878,13 @@ class Handler(BaseHTTPRequestHandler):
         if (path.startswith("/cdn/") or path.startswith("/cd/")) and path.endswith(".bundle"):
             platform = "StandaloneWindows64" if "StandaloneWindows64" in path else "Android"
             return self.serve_bundle(path.rsplit("/", 1)[-1], platform)
-        if path == "/addressable/catalog_2.9.4.hash":
-            return self.serve_file(os.path.join(DATA, "catalog_2.9.4.hash"), "text/plain")
-        if path == "/addressable/catalog_2.9.4.bin":
-            return self.serve_file(os.path.join(DATA, "catalog_2.9.4.bin"), "application/octet-stream")
+        if path in ("/addressable/catalog_2.9.4.hash", "/addressable/catalog_2.9.4.bin"):
+            # Direct to Cloudflare R2 bucket; keep 192 traffic for API only.
+            self.send_response(302)
+            self.send_header("Location", "https://pub-38dbe19f8ef54ca9a1c509ed3497afec.r2.dev/anothereidos/client/" + path.rsplit("/", 1)[-1])
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if path == "/addressable/win/catalog_2.9.4.hash":
             return self.serve_file(os.path.join(DATA, "catalog_win_2.9.4.hash"), "text/plain")
         if path == "/addressable/win/catalog_2.9.4.bin":
@@ -989,7 +998,7 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/master/bundle":
             p = get_player_by_token(self.headers.get("API-TOKEN"))
-            return self.resp(MASTER, p)
+            return self.resp(MASTER, p, ret_raw=True)
 
         parts = path.split("/")
         # /api/player/{uuid}/...
@@ -1099,11 +1108,20 @@ class Handler(BaseHTTPRequestHandler):
                 DB.commit()
             if self.command != "POST":
                 ensure_player_defaults(uuid)
-            rows = [{"id": 0, "name": r["name"] or "", "number": r["number"],
+            by_num = {r["number"]: {"id": 0, "name": r["name"] or "", "number": r["number"],
                      "unit_list": r["unit_list"] or "", "equipment_list": r["equipment_list"] or ""}
-                    for r in DB.execute("SELECT * FROM parties WHERE uuid=? ORDER BY number", (uuid,))]
-            if not rows:
-                rows = [{"id": 0, "name": "", "number": 1, "unit_list": "", "equipment_list": ""}]
+                    for r in DB.execute("SELECT * FROM parties WHERE uuid=? ORDER BY number", (uuid,))}
+            # Client hard-codes 4 party slots (numbers 1-4); missing slots NRE-black the party UI.
+            rows = [by_num.get(n, {"id": 0, "name": f"Party {n}", "number": n,
+                                   "unit_list": "0,0,0,0,0", "equipment_list": "0,0,0,0,0"})
+                    for n in (1, 2, 3, 4)]
+            for r in rows:
+                if not r["name"]:
+                    r["name"] = f"Party {r['number']}"
+                if not r["unit_list"]:
+                    r["unit_list"] = "0,0,0,0,0"
+                if not r["equipment_list"]:
+                    r["equipment_list"] = "0,0,0,0,0"
             return self.resp({"parties": rows}, p)
         if sub == "quest" and self.command != "POST":
             prog = {r["chapter_id"]: r["status"] for r in
