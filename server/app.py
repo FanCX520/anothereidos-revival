@@ -373,7 +373,7 @@ def player_obj(p):
     return {"uuid": p["uuid"], "token": p["token"] or "", "name": p["name"] or "", "hero_name": p["hero_name"] or "",
             "level": p["level"], "stamina": p["stamina"], "doller": p["doller"],
             "partner_rank": _col(p, "partner_rank"),
-            "supporter_equipment_id": _col(p, "supporter_equipment_id"),
+            "supporter_equipment_id": _col(p, "supporter_equipment_id") or None, "lang": _col(p, "lang", "en") or "en", "invalid_expiring": None,
             "players_comment": _col(p, "players_comment", ""), "last_login": p["last_login"] or "",
             "invalid": 0, "msg": "", "created_at": p["created_at"] or "", "debug_time_shift_sec": 0,
             "bg_image": _col(p, "bg_image"),
@@ -755,7 +755,7 @@ def draw_equips(count, housing_id=None):
 def quest_obj(r):
     # ApiResponseQuestData.supporter_player_uuid is int.
     return {"id": 0, "chapter_id": r["chapter_id"], "status": r["status"],
-            "supporter_player_uuid": 0, "supporter_unit_id": 0, "unit_list": ""}
+            "supporter_player_uuid": "", "supporter_unit_id": 0, "unit_list": "", "s4_challenge": 0}
 
 
 def battle_quest_obj(r):
