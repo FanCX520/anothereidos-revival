@@ -377,14 +377,15 @@ def player_obj(p):
             "players_comment": _col(p, "players_comment", ""), "last_login": p["last_login"] or "",
             "invalid": 0, "msg": "", "created_at": p["created_at"] or "", "debug_time_shift_sec": 0,
             "bg_image": _col(p, "bg_image"),
-            # long/ulong fields as strings: JsonUtility has no long
-            # support and device evidence shows exp-onward values never
-            # applied (Lv1/0/0 after field reorder); string form is
-            # accepted by Newtonsoft (ApiHome) and skipped cleanly by
-            # JsonUtility instead of aborting the player object.
-            "exp": str(total_exp), "recovery_time": str(int(time.time() * 1000)),
-            "dvs": str(p["dvs"]), "dvs_payment": "0",
-            "partner_id": str(_col(p, "partner_id")), "supporter_id": str(_col(p, "supporter_id")),
+            # Numeric long/ulong, official form. Root cause of the
+            # Lv1/0/0 home display was NOT parsing: callbackConnect-
+            # Complete skips UpdatePlayer when base_address equals
+            # mSelectLauncherServerAddress, and our repack had
+            # launcherUrl == apiServerUrl. Fixed in the client
+            # BuildConfiguration (launcher ae.slayyou.cv vs api IP).
+            "exp": total_exp, "recovery_time": int(time.time() * 1000),
+            "dvs": p["dvs"], "dvs_payment": 0,
+            "partner_id": _col(p, "partner_id"), "supporter_id": _col(p, "supporter_id"),
             "pieceCoin": piece_coins_obj(p["uuid"])}
 
 
