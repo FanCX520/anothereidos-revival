@@ -119,17 +119,17 @@ def main():
             (u for u in call(f"/api/player/{uuid}/unit", None, token)["ret"]["units"]
              if u["unit_id"] in (1, 2, 3, 4, 5)), key=lambda u: u["unit_id"])]
         default_party = next((x for x in party["ret"]["parties"] if x["number"] == 1), None)
-        check("default party number=1 with starter UnitIDs CSV (padded to 5 slots)",
+        check("default party number=1 with starter UnitIDs CSV (official shape)",
               default_party is not None
               and default_party["unit_list"]
-              == ",".join(str(i) for i in (starter_rows + [0] * 5)[:5]),
+              == ",".join(str(i) for i in starter_rows),
               party["ret"])
         _parties = party["ret"]["parties"]
-        check("party get returns 4 slots, named with 5-slot CSVs",
+        check("party get returns 4 slots, official shape",
               [x["number"] for x in _parties] == [1, 2, 3, 4]
               and all(x["name"] for x in _parties)
-              and all(len(x["unit_list"].split(",")) == 5 for x in _parties)
-              and all(len(x["equipment_list"].split(",")) == 5 for x in _parties),
+              and all(x["unit_list"] and "0" not in x["unit_list"].split(",") for x in _parties)
+              and all(x["equipment_list"] == "" for x in _parties),
               _parties)
         check("partner/supporter = first starter UnitID",
               int(join["player"]["partner_id"]) == starter_rows[0]
@@ -149,7 +149,7 @@ def main():
         party2 = call(f"/api/player/{uuid}/party", None, token)
         check("party update persisted",
               party2["ret"]["parties"][0]["name"] == "contract"
-              and party2["ret"]["parties"][0]["unit_list"] == "1,2,0,0,0", party2["ret"])
+              and party2["ret"]["parties"][0]["unit_list"] == "1,2", party2["ret"])
 
         qlist = envelope("quest list", call(f"/api/player/{uuid}/quest", None, token), ["quests"])
         qmap = {q["chapter_id"]: q["status"] for q in qlist["ret"]["quests"]}
@@ -400,7 +400,7 @@ def main():
         token = join4["player"]["token"]
         party4 = call(f"/api/player/{uuid}/party", None, token)["ret"]["parties"]
         check("custom party not overwritten by backfill",
-              party4[0]["name"] == "mine" and party4[0]["unit_list"] == "2,1,0,0,0", party4)
+              party4[0]["name"] == "mine" and party4[0]["unit_list"] == "2,1", party4)
         # account owning only non-starter units still gets partner default
         _db = _sq.connect(os.path.join(tmp, "data", "ae.db"), timeout=30)
         _db.execute("DELETE FROM player_units WHERE uuid=? AND unit_id IN (1,2,3,4,5)", (uuid,))
