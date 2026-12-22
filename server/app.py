@@ -987,25 +987,14 @@ class Handler(BaseHTTPRequestHandler):
         # empty {} player wipes exp/doller/dvs/stamina to defaults.
         if player is None:
             player = get_player_by_token(self.headers.get("API-TOKEN"))
-        # Only ApiHome is parsed with Newtonsoft (IsUseJsonConvert=true);
-        # every other envelope goes through JsonUtility, which yields a
-        # player object with uuid/token set but numeric fields zeroed
-        # (device: Lv1/doller0/dvs0/stamina recovery_time=0, partner
-        # missing) and callbackConnectComplete then calls
-        # UpdatePlayer(res.player), wiping the correct values home had
-        # just synced (item/quest/unit GETs run after home). Official
-        # master capture sends "player":null and UpdatePlayer(null) is
-        # a no-op (cbz at entry), so send the full player only on the
-        # sync points (join/check/create/home/root update) and null
-        # elsewhere.
-        _path = urlparse(self.path).path
-        _sync = (_path in ("/api/join", "/apiext/check_exist_user",
-                           "/api/player/create")
-                 or _path.endswith("/home")
-                 or (_path.startswith("/api/player/")
-                     and _path.count("/") == 3))
-        if not _sync:
-            player = None
+        # NEVER send player:null on a success response. Device evidence
+        # v1.3 (2026-12-22): callbackConnectComplete unconditionally
+        # reads res.player.token (SetToken) before the launcher/master
+        # branches, so item/quest responses with player:null crashed
+        # the login chain into Communication Error loops. The earlier
+        # Lv1/0/0 was the launcher==api address collision skipping
+        # UpdatePlayer entirely, not JsonUtility zeroing; with the
+        # addresses split (v1.3) full player objects apply correctly.
         # Quest-flow debug log (request body + ret only; no tokens logged).
         if "/quest" in self.path:
             try:
