@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -46,6 +47,20 @@ def call(path, body=None, token=None):
     return resp
 
 
+def call_err(path, body):
+    try:
+        return 200, call(path, body)
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read())
+
+
+def register(email, pw):
+    import re as _re
+    cap = call("/register/captcha")
+    code = "".join(_re.findall(r">([A-Z0-9])</text>", cap["svg"]))
+    return call("/register", {"email": email, "password": pw, "captcha_id": cap["captcha_id"], "captcha": code})
+
+
 def envelope(name, resp, ret_keys=None):
     ok = set(resp) >= {"status", "player", "ret"} and resp["status"]["status"] == 200
     if ret_keys is not None:
@@ -68,6 +83,23 @@ def main():
                 break
             except Exception:
                 time.sleep(0.2)
+        _code, _err = call_err("/api/login", {"email": "nobody@test.local", "password": "whatever1"})
+        check("unregistered login rejected with register hint",
+              _code == 400 and "/register" in _err.get("error", ""), (_code, _err))
+        _code, _err = call_err("/register", {"email": "bad-email", "password": "123456",
+                                             "captcha_id": "x", "captcha": "ABCDE"})
+        check("register bad email rejected", _code == 400, (_code, _err))
+        _cap = call("/register/captcha")
+        _code, _err = call_err("/register", {"email": "cap@test.local", "password": "123456",
+                                             "captcha_id": _cap["captcha_id"], "captcha": "WRONG"})
+        check("register bad captcha rejected", _code == 400, (_code, _err))
+        register("contract@test.local", "contract-pw")
+        _cap = call("/register/captcha")
+        import re as _re2
+        _cc = "".join(_re2.findall(r">([A-Z0-9])</text>", _cap["svg"]))
+        _code, _err = call_err("/register", {"email": "CONTRACT@test.local", "password": "contract-pw",
+                                             "captcha_id": _cap["captcha_id"], "captcha": _cc})
+        check("register duplicate email rejected (case-insensitive)", _code == 400, (_code, _err))
         login = call("/api/login", {"email": "contract@test.local", "password": "contract-pw"})
         check("login token", bool(login.get("token")), login)
         habbit = login["token"]
@@ -364,7 +396,8 @@ def main():
             check("master gzip", r.headers.get("Content-Encoding") == "gzip"
                   and len(raw) < 2_000_000, (r.headers.get("Content-Encoding"), len(raw)))
         # create endpoint with a fresh account
-        login2 = call("/api/login", {"email": "contract2@test.local", "password": "pw2"})
+        register("contract2@test.local", "pw2-pw2")
+        login2 = call("/api/login", {"email": "contract2@test.local", "password": "pw2-pw2"})
         created = envelope("player/create", call(
             "/api/player/create", {"name": "newbie", "habbit_token": login2["token"]}),
             ["units", "parties"])
@@ -600,7 +633,7 @@ def main():
         check("set_art persists art_set_id", sa["ret"]["units"][0]["art_set_id"] == _art, sa["ret"])
         # friend system (P2): second account -> find -> follow -> list
         # -> block -> remove, shapes per ApiResponseFriend*/Recommended*.
-        login2 = call("/api/login", {"email": "contract2@test.local", "password": "pw2"})
+        login2 = call("/api/login", {"email": "contract2@test.local", "password": "pw2-pw2"})
         join2 = call("/api/join", {"uuid": "", "lang": "zh", "habbit_token": login2["token"]})
         uuid2 = join2["player"]["uuid"]
         found = envelope("friend/find by target_uuid", call(
@@ -662,7 +695,8 @@ def main():
               sorted(a for a in _arts if "sinbad" in a or "sauner" in a))
         # login bonus: fresh account grants square 1 once, sheet of 30,
         # second join same day grants nothing; lang echoes
-        login_lb = call("/api/login", {"email": "contract-lb@test.local", "password": "pw-lb"})
+        register("contract-lb@test.local", "pw-lb-pw")
+        login_lb = call("/api/login", {"email": "contract-lb@test.local", "password": "pw-lb-pw"})
         join_lb = call("/api/join", {"uuid": "", "lang": "zh",
                                      "habbit_token": login_lb["token"]})
         _sheet = join_lb["ret"]["login_sheets"][0]["login_sheet"]
@@ -673,7 +707,7 @@ def main():
               and join_lb["player"]["lang"] == "zh"
               and join_lb["player"]["invalid_expiring"] is None,
               (join_lb["ret"]["login_bonus_items"], _sheet[:2]))
-        login_lb2 = call("/api/login", {"email": "contract-lb@test.local", "password": "pw-lb"})
+        login_lb2 = call("/api/login", {"email": "contract-lb@test.local", "password": "pw-lb-pw"})
         join_lb2 = call("/api/join", {"uuid": "", "lang": "zh",
                                       "habbit_token": login_lb2["token"]})
         check("login bonus not re-granted same day",

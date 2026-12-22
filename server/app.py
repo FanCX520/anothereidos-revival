@@ -227,6 +227,7 @@ CREATE TABLE IF NOT EXISTS mails(id INTEGER PRIMARY KEY AUTOINCREMENT, uuid TEXT
 CREATE TABLE IF NOT EXISTS mail_items(id INTEGER PRIMARY KEY AUTOINCREMENT, mail_id INT, kind TEXT, ref_id INT, qty INT);
 CREATE TABLE IF NOT EXISTS quest_progress(uuid TEXT, chapter_id INT, status INT DEFAULT 0, PRIMARY KEY(uuid,chapter_id));
 CREATE TABLE IF NOT EXISTS gacha_counts(uuid TEXT, housing_id TEXT, total INT DEFAULT 0, PRIMARY KEY(uuid,housing_id));
+CREATE TABLE IF NOT EXISTS announcements(id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, body TEXT, tab INT DEFAULT 1, priority INT DEFAULT 1, created_at TEXT, valid INT DEFAULT 1);
 CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, action TEXT, detail TEXT);
 CREATE TABLE IF NOT EXISTS parties(uuid TEXT, number INT, name TEXT DEFAULT '', unit_list TEXT DEFAULT '',
   equipment_list TEXT DEFAULT '', PRIMARY KEY(uuid,number));
@@ -1126,6 +1127,33 @@ def grant_reward_id(uuid, reward_id):
     return out
 
 
+def master_with_announcements(host):
+    try:
+        rows=DB.execute("SELECT * FROM announcements WHERE valid=1 ORDER BY id DESC").fetchall()
+    except Exception:
+        rows=[]
+    if not rows: return MASTER
+    base=f"http://{host}" if host else "http://213.111.160.71:2088"
+    anns=[]
+    for r in rows:
+        url=f"{base}/announce/{r['id']}"
+        anns.append({"id":100000+r["id"],"update_date":r["created_at"],"tab":r["tab"],"priority":r["priority"],
+          "valid_period_start":r["created_at"],"valid_period_end":"2099-12-31 14:59:59",
+          "title_ja":r["title"],"title_en":r["title"],"title_zh":r["title"],
+          "url_ja":url,"url_en":url,"url_zh":url})
+    m=dict(MASTER); m["master_announcements"]=anns+list(MASTER.get("master_announcements",[]))
+    return m
+
+
+_RATE={}
+_CAPTCHA={}
+def rate_ok(key, limit, window):
+    import time as _t
+    nowt=_t.time(); lst=[t for t in _RATE.get(key,[]) if nowt-t<window]
+    if len(lst)>=limit: _RATE[key]=lst; return False
+    lst.append(nowt); _RATE[key]=lst; return True
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         try:
@@ -1307,6 +1335,48 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/addressable/win/catalog_2.9.4.bin":
             return self.serve_file(os.path.join(DATA, "catalog_win_2.9.4.bin"), "application/octet-stream")
 
+        if path.startswith("/announce/"):
+            try: aid=int(path.rsplit("/",1)[-1])
+            except Exception: aid=0
+            r=DB.execute("SELECT * FROM announcements WHERE id=? AND valid=1",(aid,)).fetchone()
+            import html as _h
+            title=_h.escape(r["title"]) if r else "公告"
+            body=_h.escape(r["body"]).replace("\n","<br>") if r else "公告不存在"
+            page=f"<!DOCTYPE html><html lang='zh'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>{title}</title><style>body{{font-family:sans-serif;margin:20px;line-height:1.7;background:#111;color:#eee}}h1{{font-size:22px}}</style></head><body><h1>{title}</h1><div>{body}</div></body></html>".encode()
+            self.send_response(200); self.send_header("Content-Type","text/html; charset=utf-8"); self.send_header("Content-Length",str(len(page))); self.end_headers(); self.wfile.write(page); return
+        if path == "/register" and self.command == "GET":
+            page=REGISTER_HTML.encode()
+            self.send_response(200); self.send_header("Content-Type","text/html; charset=utf-8"); self.send_header("Content-Length",str(len(page))); self.end_headers(); self.wfile.write(page); return
+        if path == "/register/captcha" and self.command == "GET":
+            import random as _r, time as _t
+            if not rate_ok(f"cap:{self.client_address[0]}",30,600):
+                return self.send_json({"error":"验证码刷新太频繁，稍后再试"},429)
+            for _k in [k for k,v in _CAPTCHA.items() if v[1]<_t.time()]:
+                _CAPTCHA.pop(_k,None)
+            code="".join(_r.choice("ABCDEFGHJKLMNPQRSTUVWXYZ23456789") for _ in range(5))
+            cid=secrets.token_hex(8); _CAPTCHA[cid]=(code,_t.time()+300)
+            texts="".join(f"<text x='{15+i*28}' y='{32+_r.randint(-5,5)}' font-size='30' fill='{_r.choice(['#7df','#fd7','#7f7','#f9f'])}' transform='rotate({_r.randint(-18,18)} {15+i*28} 30)'>{c}</text>" for i,c in enumerate(code))
+            lines="".join(f"<line x1='{_r.randint(0,160)}' y1='{_r.randint(0,45)}' x2='{_r.randint(0,160)}' y2='{_r.randint(0,45)}' stroke='#888'/>" for _ in range(6))
+            svg=f"<svg xmlns='http://www.w3.org/2000/svg' width='160' height='45'><rect width='160' height='45' fill='#222'/>{lines}{texts}</svg>"
+            return self.send_json({"captcha_id":cid,"svg":svg})
+        if path == "/register" and self.command == "POST":
+            import re as _re, time as _t
+            email=(body.get("email") or "").strip().lower(); pw=body.get("password") or ""
+            ip=self.client_address[0]
+            if not _re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$",email) or len(email)>128:
+                return self.send_json({"error":"邮箱格式不对"},400)
+            if len(pw)<6 or len(pw)>128: return self.send_json({"error":"密码需6-128位"},400)
+            ent=_CAPTCHA.pop(body.get("captcha_id") or "",None)
+            if not ent or ent[1]<_t.time() or (body.get("captcha") or "").strip().upper()!=ent[0]:
+                if not rate_ok(f"capfail:{ip}",10,600):
+                    return self.send_json({"error":"验证码失败次数过多，10分钟后再试"},429)
+                return self.send_json({"error":"验证码不对，刷新重试"},400)
+            if not rate_ok(f"reg:{ip}",5,3600):
+                return self.send_json({"error":"注册太频繁，稍后再试"},429)
+            if DB.execute("SELECT 1 FROM accounts WHERE email=? COLLATE NOCASE",(email,)).fetchone():
+                return self.send_json({"error":"邮箱已注册，直接登录游戏"},400)
+            DB.execute("INSERT INTO accounts VALUES(?,?,?)",(email,hashlib.sha256(pw.encode()).hexdigest(),secrets.token_hex(16)))
+            DB.commit(); return self.send_json({"ok":True})
         # ---------- GM ----------
         if path == "/gm":
             return self.send_gm_page()
@@ -1334,22 +1404,28 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({
                 "launcher_version": "1.0.2.0", "launcher_request_uninstall": 0, "maintenance": 0,
                 "apps": [{"id": "1", "name": "アナザーエイドスR", "version": APP_VERSION,
-                          "identifier": "com.Habbit.AnaDos", "is_show": 1, "maintenance": 0,
+                          "identifier": "com.fancx.anadosr", "is_show": 1, "maintenance": 0,
                           "download_url": "https://pub-38dbe19f8ef54ca9a1c509ed3497afec.r2.dev/anothereidos/client/AnotherEidos-private-test.apk",
                           "created_at": None, "updated_at": "2026-12-21T00:00:00.000000Z",
                           "request_uninstall": 0}]})
         if path == "/api/login":
-            email = (body.get("email") or "").strip()
+            email = (body.get("email") or "").strip().lower()
             pw = body.get("password") or ""
             if not email or not pw:
                 return self.send_json({"status": status_err(), "player": {}, "ret": None, "token": "", "error": "missing"}, 400)
-            row = DB.execute("SELECT * FROM accounts WHERE email=?", (email,)).fetchone()
+            import re as _re
+            if not _re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", email) or len(email)>128:
+                return self.send_json({"status": status_err(), "player": {}, "ret": None, "token": "", "error": "bad email"}, 400)
+            ip=self.client_address[0]
+            row = DB.execute("SELECT * FROM accounts WHERE email=? COLLATE NOCASE", (email,)).fetchone()
             h = hashlib.sha256(pw.encode()).hexdigest()
             if row is None:
-                tok = secrets.token_hex(16)
-                DB.execute("INSERT INTO accounts VALUES(?,?,?)", (email, h, tok))
-                DB.commit()
+                if not rate_ok(f"fail:{ip}:{email}",10,600):
+                    return self.send_json({"status": status_err(), "player": {}, "ret": None, "token": "", "error": "too many attempts"}, 429)
+                return self.send_json({"status": status_err(), "player": {}, "ret": None, "token": "", "error": "未注册，请先打开网页注册 /register (not registered)"}, 400)
             elif row["pass_hash"] != h:
+                if not rate_ok(f"fail:{ip}:{email}",10,600):
+                    return self.send_json({"status": status_err(), "player": {}, "ret": None, "token": "", "error": "too many attempts"}, 429)
                 return self.send_json({"status": status_err(), "player": {}, "ret": None, "token": "", "error": "bad password"}, 400)
             else:
                 # Rotate habbit_token on each login (old token stops working).
@@ -1430,7 +1506,7 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/master/bundle":
             p = get_player_by_token(self.headers.get("API-TOKEN"))
-            return self.resp(MASTER, p, ret_raw=True)
+            return self.resp(master_with_announcements(self.headers.get("Host") or ""), p, ret_raw=True)
 
         parts = path.split("/")
         # /api/player/{uuid}/...
@@ -2379,6 +2455,19 @@ class Handler(BaseHTTPRequestHandler):
                 grant(uuid, "unit", un["id"], 1)
             audit("gacha_test", {"uuid": uuid, "housing_id": body.get("housing_id"), "got": [u["id"] for u in units]})
             return self.send_json({"ok": True, "got": [{"id": u["id"], "rarity": u["rarity"]} for u in units]})
+        if path == "/gm/api/announcements" and self.command == "GET":
+            rows=[dict(r) for r in DB.execute("SELECT * FROM announcements ORDER BY id DESC")]
+            return self.send_json({"announcements": rows})
+        if path == "/gm/api/announcements" and self.command == "POST":
+            title=(body.get("title") or "").strip()[:200]; text=(body.get("body") or "").strip()[:20000]
+            if not title: return self.send_json({"error":"title required"},400)
+            cur=DB.execute("INSERT INTO announcements(title,body,tab,priority,created_at) VALUES(?,?,?,?,?)",
+                           (title,text,int(body.get("tab") or 1),int(body.get("priority") or 1),now()))
+            DB.execute("INSERT INTO audit(ts,action,detail) VALUES(?,?,?)",(now(),"announce",title))
+            DB.commit(); return self.send_json({"ok":True,"id":cur.lastrowid})
+        if path.startswith("/gm/api/announcements/") and path.endswith("/delete") and self.command == "POST":
+            aid=int(path.split("/")[4]); DB.execute("UPDATE announcements SET valid=0 WHERE id=?",(aid,)); DB.commit()
+            return self.send_json({"ok":True})
         if path == "/gm/api/audit":
             rows = DB.execute("SELECT * FROM audit ORDER BY id DESC LIMIT 50").fetchall()
             return self.send_json({"audit": [{"ts": r["ts"], "action": r["action"], "detail": r["detail"]} for r in rows]})
@@ -2499,6 +2588,18 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
+REGISTER_HTML = """<!DOCTYPE html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AnotherEidos 私服注册</title>
+<style>body{font-family:sans-serif;background:#111;color:#eee;margin:24px}input,button{display:block;margin:10px 0;padding:10px;width:280px;max-width:90%}button{background:#c9a227;border:0;font-weight:bold}</style></head>
+<body><h2>AnotherEidos 私服注册</h2><p>注册成功后在游戏里用相同邮箱密码登录，送10000龙脉石。</p>
+<input id="email" placeholder="邮箱"><input id="pw" type="password" placeholder="密码（至少6位）">
+<div id="cap"></div><input id="code" placeholder="验证码"><button onclick="loadCap()">刷新验证码</button>
+<button onclick="reg()">注册</button><div id="msg"></div>
+<script>let cid='';
+async function loadCap(){let r=await fetch('/register/captcha');let d=await r.json();cid=d.captcha_id;document.getElementById('cap').innerHTML=d.svg}
+async function reg(){let r=await fetch('/register',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email:document.getElementById('email').value,password:document.getElementById('pw').value,captcha_id:cid,captcha:document.getElementById('code').value})});let d=await r.json();document.getElementById('msg').textContent=d.ok?'注册成功，去游戏登录吧！':d.error;if(!d.ok)loadCap()}
+loadCap();</script></body></html>"""
+
+
 GM_HTML = """<!DOCTYPE html><html lang="zh"><head><meta charset="utf-8"><title>AnotherEidos GM</title>
 <style>body{font-family:sans-serif;margin:16px}input,select,button{margin:2px;padding:6px}table{border-collapse:collapse}td,th{border:1px solid #ccc;padding:4px 8px}.box{border:1px solid #ddd;padding:10px;margin:10px 0}</style></head>
 <body><h2>AnotherEidos GM 后台</h2>
@@ -2513,6 +2614,9 @@ ID <input id="i_id" size="8"> 数量 <input id="i_qty" value="1" size="5"> <butt
 <div id="cart"></div><button onclick="sendMail()">发送邮件</button> <span id="mailres"></span></div>
 <div class="box"><h3>抽卡</h3><button onclick="loadPools()">加载卡池（全部已开启）</button> <span id="pools"></span><br>
 目标ID <input id="g_uuid" size="14"> 次数 <input id="g_n" value="10" size="4"> <button onclick="testDraw()">测试抽卡并发放</button> <span id="gres"></span></div>
+<div class="box"><h3>公告（游戏内公告列表）</h3>
+标题 <input id="a_title" size="50"><br>正文<br><textarea id="a_body" rows="6" cols="70"></textarea><br>
+<button onclick="postAnnounce()">发布公告</button> <button onclick="loadAnnounce()">刷新列表</button> <span id="ares"></span><div id="alist"></div></div>
 <div class="box"><h3>审计</h3><button onclick="loadAudit()">刷新</button><pre id="audit"></pre></div>
 <script>
 let cart=[];
@@ -2536,6 +2640,9 @@ async function sendMail(){let u=document.getElementById('m_uuid').value;if(!conf
 async function loadPools(){let d=await api('/gm/api/gacha/pools');document.getElementById('pools').textContent='世界池 '+d.world.length+' 个，装备池 '+d.equipment.length+' 个，全部开启'}
 async function testDraw(){let d=await api('/gm/api/gacha/test','POST',{uuid:document.getElementById('g_uuid').value,count:+document.getElementById('g_n').value});
  document.getElementById('gres').textContent=JSON.stringify(d)}
+async function postAnnounce(){let d=await api('/gm/api/announcements','POST',{title:document.getElementById('a_title').value,body:document.getElementById('a_body').value});document.getElementById('ares').textContent=JSON.stringify(d);loadAnnounce()}
+async function loadAnnounce(){let d=await api('/gm/api/announcements');document.getElementById('alist').innerHTML=d.announcements.map(a=>`<div>#${a.id} ${a.valid?'':'[已删]'} ${a.title} <button onclick="delAnnounce(${a.id})">删除</button></div>`).join('')}
+async function delAnnounce(id){await api('/gm/api/announcements/'+id+'/delete','POST',{});loadAnnounce()}
 async function loadAudit(){let d=await api('/gm/api/audit');document.getElementById('audit').textContent=d.audit.map(a=>a.ts+' '+a.action+' '+a.detail).join('\\n')}
 </script></body></html>"""
 
