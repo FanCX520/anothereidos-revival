@@ -45,3 +45,16 @@
 - Warehouse 打开正常，物品网格渲染完整（lr4-42）。
 - Interaction 送礼：角色列表与送礼页正常，Orange Gift Box 确认后请求到达服务端（POST unit/1/enhance_likability），但亲密度 UI 仍显示 0、礼盒数量未减——待修（lr4-44/45/47）。
 - 胜局结算：SW-20 用 Skip Ticket 扫荡，Result 三星胜局到达，奖励 Battle Record II×3、活动道具×25，服务端 quest/finish 到达（lr4-51/52）。注：顶栏体力扫荡后仍显示 939，未见扣减刷新。
+
+## Limrun lr7 轮（2026-12-22 下午，a@b.com 新号到主界面+全功能）
+
+- 登录 a@b.com 自动进 Home（Lv1，金币104200→105000，体力110/100，龙脉石30003，中央伙伴正常）；0-3 剧情 SKIP 快进完成，0-4 解锁。
+- Quests ✅ 地图/关卡列表正常。Party ✅ Edit Party 打开、选 Dyne 编入 party1 成功（注：party1 初始仅 Fan，Elaine/Alec 未在编成；第二行同为 Fan 形态）。
+- Scout ✅ 单抽（Alec 4★）+十连多次完整结果；龙脉石显示未扣（免费抽，30003 不变）。
+- Shop ✅ 渲染正常。Exchange ✅ Ether Exchange 兑换成功（Bronze 100→90）。
+- Boost ✅ Overview/详情（Dyne 属性完整）/Level Up 用16本升 Lv1→20，金币显示未扣。
+- Warehouse ✅ 物品网格正常。Mail ✅ GM 发邮件可见、Receive All 领取 Received，金币 105000→112777。
+- Interaction 送礼：初测失败（服务端 KeyError entries dict + 路径行id误作 unit_id），修复部署后复测 ✅ Yellow Gift Box 亲密度 0→10、礼盒 1→0。
+- Friend/个人页 ✅ User Information/Follow/Followers/Friend Search 页正常，Friend Code 显示，角色数66。Settings ✅ 音频滑杆页正常。
+- Gallery ⚠️ 未找到独立入口；Interaction 内 CG 缩略图锁定渲染正常，Home 角色调整面板正常。
+- logcat：仅已知 @cc InvalidKey（sinbadknight/sinbadthief），无致命异常。截图 lr7-*.png。
