@@ -31,6 +31,24 @@ PORT = int(os.environ.get("AE_PORT", "2088"))
 APP_VERSION = "5.21.0"
 
 MASTER = json.load(open(MASTER_PATH, encoding="utf-8"))["ret"]
+# Official catalog gap (verified 2026-12-22 against docs/catalog-keys.txt,
+# 75,265 keys): master_unit_arts/battle_params reference
+# sinbadknight@cc / sinbadthief@cc / saunerbeast@cc, but the official
+# catalog only carries the base names (CharacterAnimation{Images,Data}/
+# Unit/<base>), so the client logs Addressables InvalidKey for the @cc
+# forms and there is no bundle to mirror from R2 -- the key itself is
+# absent upstream. Alias those three to the base sprite in the served
+# master so rank-2 art loads instead of erroring.
+_CC_ALIAS = {"sinbadknight@cc": "sinbadknight",
+             "sinbadthief@cc": "sinbadthief",
+             "saunerbeast@cc": "saunerbeast"}
+for _art in MASTER.get("master_unit_arts", []):
+    if _art.get("pixel_art") in _CC_ALIAS:
+        _art["pixel_art"] = _CC_ALIAS[_art["pixel_art"]]
+for _unit in MASTER.get("master_units", []):
+    for _bp in _unit.get("battle_params") or []:
+        if _bp.get("file_name") in _CC_ALIAS:
+            _bp["file_name"] = _CC_ALIAS[_bp["file_name"]]
 # Expected bundle sizes from the official catalog manifest. The client
 # verifies size/CRC per bundle; serving a cache file whose size differs
 # (e.g. truncated by an old fetch bug) fails every retry and black-
@@ -140,8 +158,10 @@ def gacha_detail(h, detail_number, equip=False, sort_id=None):
             "banner": banner_base(h, equip),
             "max_count": 0, "max_daily_count": 0,
             "lottery_count": 10 if x10 else 1,
-            "ticket_id": 0, "ticket_qty": 10 if x10 else 1,
-            "stone_qty": 1000 if x10 else 100,
+            # Official wgacha/list capture 2026-12-22: Premium detail
+            # ticket_id 20010 x1/x10, stone_qty 4/40 (not 100/1000).
+            "ticket_id": 20010, "ticket_qty": 10 if x10 else 1,
+            "stone_qty": 40 if x10 else 4,
             "housing_id": h["housing_id"], "point_item_id": "", "point_item_qty": "",
             "gacha_type": h.get("gacha_type") or "",
             "sort_id": sort_id if sort_id is not None else 5000,
@@ -214,9 +234,16 @@ CREATE TABLE IF NOT EXISTS player_piece_coins(uuid TEXT, rarity INT, amount INT 
 CREATE TABLE IF NOT EXISTS piece_shop_purchases(uuid TEXT, shop_id INT, count INT DEFAULT 0, PRIMARY KEY(uuid,shop_id));
 CREATE TABLE IF NOT EXISTS item_exchanges(uuid TEXT, event_id INT, sort INT, count INT DEFAULT 0, PRIMARY KEY(uuid,event_id,sort));
 CREATE TABLE IF NOT EXISTS friendships(uuid TEXT, friend_uuid TEXT, status INT DEFAULT 0, updated_at TEXT, PRIMARY KEY(uuid,friend_uuid));
+CREATE TABLE IF NOT EXISTS login_bonus_state(uuid TEXT, bonus_id INT, stamp INT DEFAULT 0,
+  last_date TEXT DEFAULT '', PRIMARY KEY(uuid,bonus_id));
 """)
+for _col, _decl in (("lang", "TEXT DEFAULT 'en'"), ("stamina_ts", "INT DEFAULT 0")):
+    try:
+        DB.execute(f"ALTER TABLE players ADD COLUMN {_col} {_decl}")
+    except sqlite3.OperationalError:
+        pass
 try:
-    DB.execute("ALTER TABLE player_units ADD COLUMN like_val INT DEFAULT 0")
+    DB.execute("ALTER TABLE player_units ADD COLUMN like_val INT DEFAULT 100")
 except sqlite3.OperationalError:
     pass
 try:
@@ -337,9 +364,13 @@ def _col(p, name, default=0):
 
 
 def piece_coins_obj(uuid):
-    """ApiResponsePieceCoin[]: ether balances by rarity (4 bronze/5 silver/6 gold)."""
+    """ApiResponsePieceCoin[]: ether balances by rarity (4 bronze/5 silver/6 gold).
+    Official capture 2026-12-22: pieceCoin is [] when the player has no
+    balance; only send the three rarity rows once any balance exists."""
     have = {r["rarity"]: r["amount"] for r in
             DB.execute("SELECT * FROM player_piece_coins WHERE uuid=?", (uuid,))}
+    if not any(have.get(r, 0) > 0 for r in (4, 5, 6)):
+        return []
     return [{"rarity": r, "current_amount": have.get(r, 0)} for r in (4, 5, 6)]
 
 
@@ -371,7 +402,7 @@ def player_obj(p):
     # int/string fields go first and long/ulong/array fields last.
     # recovery_time is epoch MILLISECONDS (CommonScene.updateStamina).
     return {"uuid": p["uuid"], "token": p["token"] or "", "name": p["name"] or "", "hero_name": p["hero_name"] or "",
-            "level": p["level"], "stamina": p["stamina"], "doller": p["doller"],
+            "level": p["level"], "stamina": effective_stamina(p), "doller": p["doller"],
             "partner_rank": _col(p, "partner_rank"),
             "supporter_equipment_id": _col(p, "supporter_equipment_id") or None, "lang": _col(p, "lang", "en") or "en", "invalid_expiring": None,
             "players_comment": _col(p, "players_comment", ""), "last_login": p["last_login"] or "",
@@ -409,7 +440,7 @@ def grant(uuid, kind, ref_id, qty):
         if row:
             DB.execute("UPDATE player_units SET possession=possession+?, bonds=bonds+? WHERE id=?", (qty, qty, row["id"]))
         else:
-            DB.execute("INSERT INTO player_units(uuid,unit_id,possession,created_at) VALUES(?,?,?,?)", (uuid, ref_id, qty, now()))
+            DB.execute("INSERT INTO player_units(uuid,unit_id,possession,like_val,created_at) VALUES(?,?,?,?,?)", (uuid, ref_id, qty, 100, now()))
         out.append({"id": 0, "item_id": ref_id, "qty": qty, "expiring": ""})
     elif kind == "equipment":
         if ref_id not in EQUIPS:
@@ -471,7 +502,7 @@ def unit_obj(r):
     # ApiResponseUnitData.like is the likability value; like_status tiers
     # follow the master fav thresholds (30/50/100) as a private-server
     # assumption pending real-device confirmation.
-    like = _col(r, "like_val")
+    like = max(100, _col(r, "like_val"))  # Fan: default full intimacy
     like_status = 3 if like >= 100 else 2 if like >= 50 else 1 if like >= 30 else 0
     art = _col(r, "art_set_id") or _default_art_set_id(r["unit_id"], r["promotion_num"])
     return {"id": r["id"], "unit_id": r["unit_id"], "art_set_id": art, "like": like, "exp": r["exp"], "bonds": r["bonds"],
@@ -479,6 +510,64 @@ def unit_obj(r):
             "skill_levels": _norm_skill_levels(r["skill_levels"]), "favorite": r["favorite"], "like_status": like_status,
             "created_at": _norm_created_at(r["created_at"])}
 
+
+def unit_exstills_obj(uuid):
+    """ApiResponseExStillData[] for every master_still whose unlock
+    condition the player meets. This list is the ONLY lock input for
+    Interaction CG: UIInteractStillPanel.UpdateLock looks up
+    GetStillOpenData(CharacterData.StillGID) (= master_still
+    character_base_id) for an entry with still_no == master_still
+    number; possession/like/gallery data are never consulted there,
+    they only feed the "To Unlock" popup text. Returning only the
+    exchange-item stills (163/859) therefore left every intimacy CG
+    locked even at Intimacy 100 (2026-12-22 Limrun C line).
+    Conditions by master_still shape (859 rows): favorite_id (281)
+    = own that unit with like>=100 (unit_id, when set, must also be
+    owned); item_id (163) = own the exchange item, or own the
+    character (deliberate over-unlock like gallery: 126/163 item_ids
+    are not master_items at all and the memory-exchange shop is a
+    stub, so those CG would be permanently unreachable otherwise);
+    chapter_id (415) = chapter cleared (quest_progress status>=3)."""
+    like_by_unit = {}
+    like_by_favorite = {}
+    owned_still_gids = set()
+    for r in DB.execute("SELECT unit_id, like_val FROM player_units WHERE uuid=?", (uuid,)):
+        like = safe_int(_col(r, "like_val"))
+        like_by_unit[r["unit_id"]] = max(like_by_unit.get(r["unit_id"], 0), like)
+        gid = (UNITS.get(r["unit_id"]) or {}).get("still_gid")
+        if gid:
+            owned_still_gids.add(gid)
+        # Forms of one character share master favorite_id (e.g. units
+        # 1/2 both favorite 1); intimacy may sit on either form's row.
+        fav = (UNITS.get(r["unit_id"]) or {}).get("favorite_id")
+        if fav:
+            like_by_favorite[fav] = max(like_by_favorite.get(fav, 0), like)
+    owned_items = {r["item_id"] for r in DB.execute(
+        "SELECT item_id FROM player_items WHERE uuid=? AND qty>0", (uuid,))}
+    cleared = {r["chapter_id"] for r in DB.execute(
+        "SELECT chapter_id FROM quest_progress WHERE uuid=? AND status>=3", (uuid,))}
+    out = []
+    for i, s in enumerate(MASTER.get("master_still", [])):
+        if s.get("favorite_id"):
+            ok = max(like_by_unit.get(s["favorite_id"], -1),
+                     like_by_favorite.get(s["favorite_id"], -1)) >= 100
+            if s.get("unit_id"):
+                ok = ok and s["unit_id"] in like_by_unit
+        elif s.get("item_id"):
+            ok = (s["item_id"] in owned_items
+                  or s["character_base_id"] in owned_still_gids)
+            if s.get("unit_id"):
+                ok = ok and s["unit_id"] in like_by_unit
+        elif s.get("chapter_id"):
+            ok = s["chapter_id"] in cleared
+        elif s.get("unit_id"):
+            ok = s["unit_id"] in like_by_unit
+        else:
+            ok = False
+        if ok:
+            out.append({"id": i + 1, "unit_id": s["character_base_id"],
+                        "still_no": s["number"]})
+    return out
 
 
 def _friend_unit_obj(uuid, unit_id):
@@ -687,6 +776,108 @@ def pay_costs(uuid, costs):
             for iid in agg]
 
 
+STAMINA_MAX = 100
+STAMINA_RECOVER_MS = 360000  # client updateStamina: +1 per 360000ms
+
+
+def effective_stamina(p):
+    """Stamina including time recovery. players.stamina is the value at
+    stamina_ts (epoch ms); below the 100 cap it regains 1 per 6 minutes.
+    Over-cap values (GM/starter 120+) never decay. player_obj sends the
+    effective value with recovery_time=now (official capture shape), so
+    the client display ticks from the right base."""
+    base = safe_int(p["stamina"])
+    ts = _col(p, "stamina_ts")
+    if base >= STAMINA_MAX or not ts:
+        return base
+    gained = max(0, int(time.time() * 1000) - safe_int(ts)) // STAMINA_RECOVER_MS
+    return min(STAMINA_MAX, base + gained)
+
+
+def spend_stamina(uuid, cost):
+    """Materialize recovery, then deduct cost. Private server: never
+    block a stage on stamina -- refill to the 120 baseline first when
+    short (existing quest/start policy), then deduct for real so the
+    top bar moves. Returns the new stamina."""
+    cost = safe_int(cost)
+    p = DB.execute("SELECT * FROM players WHERE uuid=?", (uuid,)).fetchone()
+    cur = effective_stamina(p) if p else 0
+    if cost > 0 and cur < cost:
+        cur = 120
+    cur = max(0, cur - cost)
+    DB.execute("UPDATE players SET stamina=?, stamina_ts=? WHERE uuid=?",
+               (cur, int(time.time() * 1000), uuid))
+    DB.commit()
+    return cur
+
+
+def pay_gacha_cost(uuid, body, count):
+    """Deduct scout cost per official detail (stone 4/draw, ticket
+    20010 x1/draw). cost_type is "STONE"/"TICKET" (ApiExecuteGacha2);
+    absent cost_type defaults to STONE. Returns False if unaffordable
+    (nothing spent) so the caller can 400 instead of free-drawing."""
+    if str(body.get("cost_type") or "STONE").upper().startswith("TICKET"):
+        return spend_item(uuid, 20010, count)
+    return spend_item(uuid, 1, 4 * count)
+
+
+def login_bonus_sheets(uuid, stamp, bonus_id=2):
+    """ApiResponseLoginSheets[] for master_login_bonuses id=2 (the only
+    sheet in master: 30 squares, rewards_pack_id=2). Shape per official
+    join capture 2026-12-22."""
+    packs = sorted((r for r in MASTER.get("master_login_rewards_packs", [])
+                    if r.get("pack_id") == 2), key=lambda r: r.get("square") or 0)
+    sheet = [{"id": 0, "master_login_bonus_id": bonus_id,
+              "stamp_square_num": r.get("square") or 0,
+              "rewards_pack_rec_id": r["id"],
+              "acquired": 1 if (r.get("square") or 0) <= stamp else 0,
+              "acquired_count": 1 if (r.get("square") or 0) <= stamp else 0,
+              "updated_at": now().replace(" ", "T") + ".000000Z"}
+             for r in packs]
+    return [{"master_login_bonus_id": bonus_id, "login_sheet": sheet}]
+
+
+def claim_login_bonus(uuid):
+    """Grant today's login-bonus square once per JST calendar day.
+    Returns (doller, dvs, items, acquired_sheets, sheets). After square
+    30 the sheet repeats from square 1 (master repeat_count=0, type=0
+    permanent sheet; private-server assumption)."""
+    today = datetime.now(timezone(timedelta(hours=9))).strftime("%Y-%m-%d")
+    row = DB.execute("SELECT * FROM login_bonus_state WHERE uuid=? AND bonus_id=2",
+                     (uuid,)).fetchone()
+    stamp = row["stamp"] if row else 0
+    if row and row["last_date"] == today:
+        return 0, 0, [], [], login_bonus_sheets(uuid, stamp)
+    stamp = stamp % 30 + 1
+    pack = next((r for r in MASTER.get("master_login_rewards_packs", [])
+                 if r.get("pack_id") == 2 and r.get("square") == stamp), None)
+    doller = dvs = 0
+    items = []
+    if pack:
+        for k in range(1, 6):
+            iid, qty = safe_int(pack.get(f"item_id_{k}")), safe_int(pack.get(f"qty_{k}"))
+            if iid <= 0 or qty <= 0:
+                continue
+            if iid == 3:
+                doller += qty
+                grant(uuid, "doller", 3, qty)
+            elif iid in (1, 2):
+                dvs += qty
+                grant(uuid, "dvs", 1, qty)
+            else:
+                grant(uuid, "item", iid, qty)
+            items.append({"id": 0, "item_id": iid, "expiring": None, "qty": qty})
+    DB.execute("INSERT INTO login_bonus_state(uuid,bonus_id,stamp,last_date) VALUES(?,2,?,?) "
+               "ON CONFLICT(uuid,bonus_id) DO UPDATE SET stamp=excluded.stamp, "
+               "last_date=excluded.last_date", (uuid, stamp, today))
+    DB.commit()
+    sheets = login_bonus_sheets(uuid, stamp)
+    acquired = [{"master_login_bonus_id": 2,
+                 "login_sheet": [s for s in sheets[0]["login_sheet"]
+                                 if s["stamp_square_num"] == stamp]}]
+    return doller, dvs, items, acquired, sheets
+
+
 def _row_costs(row, id_key, num_key):
     """[(item_id, qty)] from a master row's numbered cost columns
     (k=1..6); id_key/num_key are format strings with one {} slot."""
@@ -858,20 +1049,53 @@ def ensure_player_defaults(uuid):
         elif not (row["unit_list"] or ""):
             DB.execute("UPDATE parties SET unit_list=? WHERE uuid=? AND number=1",
                        (unit_csv, uuid))
+        # Parties 2-4 must also carry a unit in storage (official DB
+        # shape: unit_list "1" on a new account), not just in the
+        # party_rows() response mask: the client seeds its edit list
+        # once and blocks sortie while any of the four is empty.
+        for n in (2, 3, 4):
+            row = DB.execute("SELECT * FROM parties WHERE uuid=? AND number=?",
+                             (uuid, n)).fetchone()
+            if row is None:
+                DB.execute("INSERT INTO parties(uuid,number,name,unit_list,equipment_list) "
+                           "VALUES(?,?,?,?,'')", (uuid, n, f"party{n}", str(starter_rows[0])))
+            elif not [v for v in str(row["unit_list"] or "").split(",")
+                      if v.strip() not in ("", "0")]:
+                DB.execute("UPDATE parties SET unit_list=? WHERE uuid=? AND number=?",
+                           (str(starter_rows[0]), uuid, n))
     DB.commit()
+
+
+def party_fallback_unit(uuid):
+    """UnitID used to fill an otherwise-empty party: partner if owned,
+    else the first owned unit, else 1 (official new-account shape)."""
+    owned = [r["unit_id"] for r in DB.execute(
+        "SELECT unit_id FROM player_units WHERE uuid=? ORDER BY id", (uuid,))]
+    prow = DB.execute("SELECT partner_id FROM players WHERE uuid=?", (uuid,)).fetchone()
+    partner = safe_int(prow["partner_id"]) if prow else 0
+    if partner in owned:
+        return str(partner)
+    return str(owned[0]) if owned else "1"
 
 
 def party_rows(uuid):
     """ApiResponsePartyData[4], official shape (capture 2026-12-22):
     every row name=partyN, unit_list = owned UnitIDs CSV (no zero
-    padding), equipment_list "" when none. Empty parties carry the
-    partner unit ("1" officially) -- zero-filled CSVs NRE in
-    CheckConnectUpdateParty on sortie for new players."""
-    prow = DB.execute("SELECT partner_id FROM players WHERE uuid=?", (uuid,)).fetchone()
-    fallback = str(prow["partner_id"]) if prow and prow["partner_id"] else "1"
+    padding), equipment_list "" when none. Officially all four parties
+    carry a unit ("1" on a new account): the client checks ALL four
+    edit parties before sortie (UserDataManager.CheckShowEmptyParty-
+    Dialog -> IsEmptyParty(1..4) over KeepPartyData.EditUnitPartyList,
+    seeded from these rows), so any empty slot pops "You have a party
+    with no units." and blocks sortie/return. Empty or unowned-only
+    parties therefore carry the fallback owned unit; returning fewer
+    than 4 rows black-screens UIParty (missing-slot NRE), so always 4."""
+    owned = {r["unit_id"] for r in DB.execute(
+        "SELECT unit_id FROM player_units WHERE uuid=?", (uuid,))}
+    fallback = party_fallback_unit(uuid)
     by_num = {}
     for r in DB.execute("SELECT * FROM parties WHERE uuid=? ORDER BY number", (uuid,)):
-        units = [v.strip() for v in str(r["unit_list"] or "").split(",") if v.strip() not in ("", "0")]
+        units = [v.strip() for v in str(r["unit_list"] or "").split(",")
+                 if v.strip() not in ("", "0") and safe_int(v.strip()) in owned]
         equips = [v.strip() for v in str(r["equipment_list"] or "").split(",") if v.strip() not in ("", "0")]
         by_num[r["number"]] = {"name": r["name"] or f"party{r['number']}", "number": r["number"],
                                "unit_list": ",".join(units) or fallback,
@@ -1181,16 +1405,28 @@ class Handler(BaseHTTPRequestHandler):
             if p is None:
                 p = self._create_player(acc["email"], "可爱的你")
             ensure_player_defaults(p["uuid"])
-            if True:
+            # Keep existing token: rotating on every join kicks other
+            # sessions of the same account (E-401 bad token on writes).
+            if not p["token"]:
                 DB.execute("UPDATE players SET token=?, last_login=? WHERE uuid=?", (secrets.token_hex(16), now(), p["uuid"]))
                 DB.commit()
                 p = DB.execute("SELECT * FROM players WHERE uuid=?", (p["uuid"],)).fetchone()
-            items = [{"id": 0, "item_id": r["item_id"], "expiring": "", "qty": r["qty"]}
+            # Official join lang echoes into player.lang; accept en/ja/zh.
+            if body.get("lang") in ("en", "ja", "zh"):
+                DB.execute("UPDATE players SET lang=? WHERE uuid=?",
+                           (body["lang"], p["uuid"]))
+                DB.commit()
+            lb_doller, lb_dvs, lb_items, lb_acquired, lb_sheets = claim_login_bonus(p["uuid"])
+            p = DB.execute("SELECT * FROM players WHERE uuid=?", (p["uuid"],)).fetchone()
+            items = [{"id": 0, "item_id": r["item_id"], "expiring": None, "qty": r["qty"]}
                      for r in DB.execute("SELECT * FROM player_items WHERE uuid=?", (p["uuid"],))]
-            ret = {"items": items, "login_bonus_doller": 0, "login_bonus_dvs": 0, "login_bonus_items": [],
-                   "acquired_login_bonus": [], "login_sheets": [], "subscription_doller": 0, "subscription_dvs": 0,
+            ret = {"items": items, "login_bonus_doller": lb_doller, "login_bonus_dvs": lb_dvs,
+                   "login_bonus_items": lb_items,
+                   "acquired_login_bonus": lb_acquired, "login_sheets": lb_sheets,
+                   "subscription_doller": 0, "subscription_dvs": 0,
                    "subscription_items": [], "distribution_doller": 0, "distribution_dvs": 0,
-                   "distribution_items": [], "distribution_units": []}
+                   "distribution_items": [], "distribution_units": [],
+                   "return_stamina_info": []}
             return self.resp(ret, p)
 
         if path == "/master/bundle":
@@ -1305,7 +1541,11 @@ class Handler(BaseHTTPRequestHandler):
                         "ON CONFLICT(uuid,number) DO UPDATE SET name=excluded.name, "
                         "unit_list=excluded.unit_list, equipment_list=excluded.equipment_list",
                         (uuid, safe_int(pt.get("number")), pt.get("name") or "",
-                         _fix_csv(pt.get("unit_list")), pt.get("equipment_list") or ""))
+                         # Never store an empty party: the client blocks
+                         # sortie while any edit party is empty, and it
+                         # does not re-seed from this response in-session.
+                         _fix_csv(pt.get("unit_list")) or party_fallback_unit(uuid),
+                         pt.get("equipment_list") or ""))
                 DB.commit()
             if self.command != "POST":
                 ensure_player_defaults(uuid)
@@ -1337,12 +1577,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.resp(None, p, code=400, err=status_err())
             cost = safe_int(CHAPTERS[chapter_id].get("stamina"))
             if cost > 0:
-                # Private server: never block a stage on stamina; refill to
-                # the 120 baseline first when short, then deduct the cost.
-                cur = DB.execute("SELECT stamina FROM players WHERE uuid=?", (uuid,)).fetchone()["stamina"]
-                if cur < cost:
-                    DB.execute("UPDATE players SET stamina=120 WHERE uuid=?", (uuid,))
-                DB.execute("UPDATE players SET stamina=MAX(0, stamina-?) WHERE uuid=?", (cost, uuid))
+                spend_stamina(uuid, cost)
             # Client StageStatus: OPEN=2 once a stage is entered; never
             # downgrade a cleared stage (STAR1..3 = 3..5) on re-entry.
             DB.execute("INSERT INTO quest_progress(uuid,chapter_id,status) VALUES(?,?,2) "
@@ -1419,6 +1654,8 @@ class Handler(BaseHTTPRequestHandler):
                 count = 10
             if body.get("count"):
                 count = max(1, min(10, safe_int(body["count"], 1)))
+            if not pay_gacha_cost(uuid, body, count):
+                return self.resp(None, p, code=400, err=status_err("E-GACHA", "insufficient cost"))
             units = draw_units(count, housing_id)
             objs = []
             for un in units:
@@ -1430,6 +1667,7 @@ class Handler(BaseHTTPRequestHandler):
             DB.commit()
             ret = {"Winning_ids": [u["id"] for u in units], "units": objs, "items": [], "gacha_infos": [],
                    "bonus_items": [], "next_detail": detail_number}
+            p = DB.execute("SELECT * FROM players WHERE uuid=?", (uuid,)).fetchone()
             return self.resp(ret, p)
         if sub == "equipment_gacha/list" or sub == "equipment_gacha":
             groups = [g for i, h in enumerate(EQUIP_HOUSINGS)
@@ -1443,6 +1681,8 @@ class Handler(BaseHTTPRequestHandler):
             count = 10 if safe_int(body.get("detail_number"), 1) >= 2 else 1
             if body.get("count"):
                 count = max(1, min(10, safe_int(body["count"], 1)))
+            if not pay_gacha_cost(uuid, body, count):
+                return self.resp(None, p, code=400, err=status_err("E-GACHA", "insufficient cost"))
             equips = draw_equips(count, housing_id)
             objs = []
             for e in equips:
@@ -1454,20 +1694,41 @@ class Handler(BaseHTTPRequestHandler):
             DB.execute("INSERT INTO gacha_counts(uuid,housing_id,total) VALUES(?,?,?) ON CONFLICT(uuid,housing_id) DO UPDATE SET total=total+excluded.total",
                        (uuid, housing_id or "", count))
             DB.commit()
+            p = DB.execute("SELECT * FROM players WHERE uuid=?", (uuid,)).fetchone()
             return self.resp({"Winning_ids": [e["id"] for e in equips], "equipments": objs, "items": [],
                               "bonus_items": [], "piece_coins": [], "effect_params": []}, p)
         if sub == "stamina_recover":
-            DB.execute("UPDATE players SET stamina=120 WHERE uuid=?", (uuid,))
+            DB.execute("UPDATE players SET stamina=120, stamina_ts=? WHERE uuid=?",
+                       (int(time.time() * 1000), uuid))
             DB.commit()
             return self.resp({}, DB.execute("SELECT * FROM players WHERE uuid=?", (uuid,)).fetchone())
         if sub == "lang":
+            if body.get("lang") in ("en", "ja", "zh"):
+                DB.execute("UPDATE players SET lang=? WHERE uuid=?", (body["lang"], uuid))
+                DB.commit()
+                p = DB.execute("SELECT * FROM players WHERE uuid=?", (uuid,)).fetchone()
             return self.resp({}, p)
         if sub == "friend":
             return self.resp({"friends": friend_list_obj(uuid)}, p)
         if sub == "product":
-            return self.resp({"products": [], "subscription_info": [], "shops": []}, p)
+            # Official capture: products/shops are master id lists of
+            # open rows (client joins against master_products/shops).
+            # Listing them is display-only; purchases stay stubbed
+            # (no real charging, no free grant of paid products).
+            # Category-1 stone packs only: master marks all 171
+            # products open, but official listed 28 (server time
+            # windows); the 159 category-2 packs are mostly expired
+            # event packs and would flood the shop.
+            return self.resp({
+                "products": [r["id"] for r in MASTER.get("master_products", [])
+                             if r.get("open") and r.get("category_id") == 1],
+                "subscription_info": [],
+                "shops": [r["id"] for r in MASTER.get("master_shops", []) if r.get("open")]}, p)
         if sub == "unit/exstills":
-            return self.resp({"unit_exstills": []}, p)
+            # ApiResponseExStill{unit_exstills}: every unlocked still
+            # (intimacy/item/chapter conditions, see unit_exstills_obj).
+            # This is the sole Interaction CG lock input client-side.
+            return self.resp({"unit_exstills": unit_exstills_obj(uuid)}, p)
         if sub == "equipment/exstills":
             return self.resp({"equipment_exstills": []}, p)
         if sub == "unit/exp_up":
@@ -1629,7 +1890,12 @@ class Handler(BaseHTTPRequestHandler):
                 units_out.append(unit_obj(row))
             if not units_out:
                 units_out = [unit_obj(r) for r in DB.execute("SELECT * FROM player_units WHERE uuid=? ORDER BY id", (uuid,))]
-            return self.resp({"units": units_out, "items": items_out, "win": True}, p)
+            # ApiResponsePresent{units,items,unit_exstills}: client
+            # UpdateStillOpenDatas(unit_exstills) unlocks CG in place
+            # when a gift/ring pushes intimacy to 100.
+            return self.resp({"units": units_out, "items": items_out,
+                              "unit_exstills": unit_exstills_obj(uuid),
+                              "win": True}, p)
         if sub in ("unit/change_art", "unit/set_art"):
             # ApiChangeArt.SendParamater = {data:[{id, art_set_id}]};
             # the real client path is unit/set_art (metadata literal).
@@ -1818,7 +2084,10 @@ class Handler(BaseHTTPRequestHandler):
                     items_out.append({"id": 0, "item_id": ring_id, "expiring": "", "qty": item_balance(uuid, ring_id)})
             if not units_out:
                 units_out = [unit_obj(r) for r in DB.execute("SELECT * FROM player_units WHERE uuid=? ORDER BY id", (uuid,))]
-            return self.resp({"units": units_out, "items": items_out, "win": True}, p)
+            # ApiResponsePresent shape as enhance_likability above.
+            return self.resp({"units": units_out, "items": items_out,
+                              "unit_exstills": unit_exstills_obj(uuid),
+                              "win": True}, p)
         if sub == "piece_shops":
             # ApiResponsePieceShops{piece_shops:[{id,remain}]} from master;
             # shop_type 0 rows are coin definitions, not purchasable shops.
@@ -1868,8 +2137,15 @@ class Handler(BaseHTTPRequestHandler):
             return self.resp({"items": [], "units": []}, p)
         if sub == "gallery":
             # ApiResponseGallery{galleries:Int32[]}: unlock by owning the
-            # gallery's unit (master like/chapter thresholds are all zero;
-            # item_id galleries also require owning that item).
+            # gallery's unit (item_id galleries also require that item).
+            # Deliberate private-server over-unlock vs official master
+            # thresholds (3315 galleries: lock_no 1 own=1392, 2 rank=
+            # 556, 5 bonds100/200=1332, 7/8 exchange item=35): rank/
+            # bonds gates are not enforced so owned characters' CG is
+            # viewable for preservation. There is no standalone Gallery
+            # menu entry in this client: GalleryScene/UIGallery.Init
+            # take a unit_id (per-character, via character list/detail),
+            # and this endpoint is only called from GalleryScene.
             owned_units = {r["unit_id"] for r in DB.execute("SELECT unit_id FROM player_units WHERE uuid=?", (uuid,))}
             owned_items = {r["item_id"] for r in DB.execute("SELECT item_id FROM player_items WHERE uuid=? AND qty>0", (uuid,))}
             unlocked = [g["id"] for g in GALLERIES
@@ -1914,9 +2190,19 @@ class Handler(BaseHTTPRequestHandler):
         if sub in ("exchange/get_coin", "exchange_memory", "exchange/get_equipment"):
             return self.resp({"pieceCoins": piece_coins_obj(uuid), "items": []}, p)
         if sub.startswith("purchases/"):
+            # Payment boundary (decided 2026-12-22): shape-only stub.
+            # No real charging and NO free grant of paid products --
+            # granting here would desync the client's receipt/webview
+            # flow; currency needs are covered by starter dvs, login
+            # bonus, mail/GM grants and free piece-shop ether.
             return self.resp({"next_url": "", "product_id": "", "amount": "0",
                               "status": "stub", "error": ""}, p)
-        if sub in ("clear_login_sheets", "dragon_vein_list", "login_bonus"):
+        if sub == "login_bonus":
+            row = DB.execute("SELECT stamp FROM login_bonus_state WHERE uuid=? AND bonus_id=2",
+                             (uuid,)).fetchone()
+            return self.resp({"login_sheets": login_bonus_sheets(uuid, row["stamp"] if row else 0),
+                              "subscription_info": []}, p)
+        if sub in ("clear_login_sheets", "dragon_vein_list"):
             return self.resp({}, p)
         return self.resp({}, p)
 
@@ -1948,22 +2234,46 @@ class Handler(BaseHTTPRequestHandler):
                    "ON CONFLICT(uuid,chapter_id) DO UPDATE SET status=excluded.status",
                    (uuid, chapter_id, status))
         DB.commit()
+        # Skip sweep: count=skip_count, item_id=30 (skip ticket), and
+        # no quest/start precedes it (server quest-debug 2026-12-22:
+        # finish chapter 2320120 item_id=30 count=1), so stamina and
+        # tickets are deducted here or not at all -- that was the
+        # "stamina 939 unchanged after sweep" report. Normal battles
+        # send count=0 and already paid stamina at quest/start.
+        skip_count = max(0, min(99, safe_int(data.get("count"))))
+        if skip_count > 0:
+            spend_stamina(uuid, safe_int(ch.get("stamina")) * skip_count)
+            if safe_int(data.get("item_id")):
+                spend_item(uuid, safe_int(data.get("item_id")), skip_count)
         details = {"normal": [], "rare": [], "anyone": [], "s2": [], "s3": [],
                    "first": [], "first_s3": [], "first_s4": [], "lottery_ticket": []}
         if win:
-            details["normal"] = grant_reward_id(uuid, ch.get("reward_id"))
-            details["rare"] = grant_reward_id(uuid, ch.get("rare_reward_id"))
-            details["anyone"] = grant_reward_id(uuid, ch.get("anyone_reward_id"))
+            # Repeatable buckets grant once per sweep; first-clear
+            # buckets only on the first clear as before.
+            for _ in range(max(1, skip_count)):
+                details["normal"] += grant_reward_id(uuid, ch.get("reward_id"))
+                details["rare"] += grant_reward_id(uuid, ch.get("rare_reward_id"))
+                details["anyone"] += grant_reward_id(uuid, ch.get("anyone_reward_id"))
+                if stars >= 2:
+                    details["s2"] += grant_reward_id(uuid, ch.get("s2_reward_id"))
+                if stars >= 3:
+                    details["s3"] += grant_reward_id(uuid, ch.get("s3_reward_id"))
             if prev_status < 3:
                 details["first"] = grant_reward_id(uuid, ch.get("first_reward_id"))
-            if stars >= 2:
-                details["s2"] = grant_reward_id(uuid, ch.get("s2_reward_id"))
-            if stars >= 3:
-                details["s3"] = grant_reward_id(uuid, ch.get("s3_reward_id"))
-                if prev_status < 5:
-                    details["first_s3"] = grant_reward_id(uuid, ch.get("first_s3_reward_id"))
+            if stars >= 3 and prev_status < 5:
+                details["first_s3"] = grant_reward_id(uuid, ch.get("first_s3_reward_id"))
+            # Bonds: official gallery text says bonds grow by clearing
+            # battles with the unit; +1 per clear to the sortie party
+            # (rate is a private-server assumption, no master table).
+            party_row = DB.execute("SELECT unit_list FROM parties WHERE uuid=? AND number=?",
+                                   (uuid, safe_int(data.get("party_num")) or 1)).fetchone()
+            for tok in str(party_row["unit_list"] if party_row else "").split(","):
+                if tok.strip().isdigit():
+                    DB.execute("UPDATE player_units SET bonds=bonds+? WHERE uuid=? AND unit_id=?",
+                               (max(1, skip_count), uuid, int(tok)))
+            DB.commit()
         if win:
-            gain = safe_int(ch.get("user_exp"))
+            gain = safe_int(ch.get("user_exp")) * max(1, skip_count)
             if gain > 0:
                 DB.execute("UPDATE players SET exp=exp+? WHERE uuid=?", (gain, uuid))
                 DB.commit()
