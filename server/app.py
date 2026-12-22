@@ -46,6 +46,28 @@ UNITS = {u["id"]: u for u in MASTER["master_units"]}
 EQUIPS = {e["id"]: e for e in MASTER["master_equipments"]}
 ITEMS = {i["id"]: i for i in MASTER["master_items"]}
 CHAPTERS = {c["id"]: c for c in MASTER["master_chapters"]}
+# Client UserExpStaminaMaster.asset (masterdata bundle): cumulative
+# TotalExp threshold per player level 1..120 (stamina max is 100 at every
+# level). The client derives the displayed level ONLY from player.exp
+# (UserDataCalculator.GetPlayerLevel(exp) over this table; UpdatePlayer
+# never reads player.level), so player_obj must send cumulative exp.
+USER_EXP_TOTAL = [
+    0, 500, 1300, 2540, 3860, 5260, 6740, 8300, 9940, 11660, 13460, 15340,
+    17300, 19340, 21460, 23660, 25940, 28300, 30740, 33260, 35860, 38540,
+    41300, 44140, 47060, 50060, 53140, 56300, 59540, 62890, 66350, 69920,
+    73600, 77390, 81290, 85490, 89990, 94790, 99890, 105290, 110990,
+    116990, 123290, 129890, 136790, 143990, 151490, 159290, 167390,
+    175790, 184490, 193490, 202990, 212990, 223490, 234490, 245990,
+    257990, 270490, 283490, 296990, 310990, 325490, 340490, 355990,
+    371990, 388990, 406990, 425990, 445990, 466990, 488990, 511990,
+    535990, 560990, 586990, 613990, 641990, 670990, 700990, 731990,
+    763990, 796990, 830990, 865990, 901990, 938990, 976990, 1015990,
+    1055990, 1096990, 1138990, 1181990, 1225990, 1270990, 1316990,
+    1363990, 1411990, 1460990, 1510990, 1561990, 1613990, 1667990,
+    1723990, 1781990, 1841990, 1903990, 1967990, 1967990, 2033990,
+    2101990, 2171990, 2244990, 2320990, 2399990, 2481990, 2566990,
+    2654990, 2745990, 2839990,
+]
 REWARDS = {}
 for r in MASTER["master_rewards"]:
     REWARDS.setdefault(r["reward_id"], []).append(r)
@@ -336,8 +358,18 @@ def piece_coin_balance(uuid, rarity):
 
 
 def player_obj(p):
+    # exp on the wire is cumulative (see USER_EXP_TOTAL); players.exp in
+    # the DB is the within-level remainder maintained by battle_end, and
+    # GM-set levels may have exp=0, so send threshold(level)+remainder.
+    level = max(1, min(safe_int(p["level"], 1), len(USER_EXP_TOTAL)))
+    total_exp = USER_EXP_TOTAL[level - 1] + max(0, safe_int(p["exp"]))
     return {"uuid": p["uuid"], "token": p["token"] or "", "name": p["name"] or "", "hero_name": p["hero_name"] or "",
-            "level": p["level"], "exp": p["exp"], "stamina": p["stamina"], "recovery_time": int(time.time()),
+            # recovery_time is epoch MILLISECONDS: CommonScene.updateStamina
+            # computes (GetServerTimeAtMilliseconds() - recovery_time)
+            # // 360000 and adds that to stamina. Seconds/0 here inflated
+            # displayed stamina to ~4,994,185 on 2026-12-22.
+            "level": p["level"], "exp": total_exp, "stamina": p["stamina"],
+            "recovery_time": int(time.time() * 1000),
             "doller": p["doller"], "dvs": p["dvs"], "dvs_payment": 0,
             "partner_id": _col(p, "partner_id"), "partner_rank": _col(p, "partner_rank"),
             "supporter_id": _col(p, "supporter_id"), "supporter_equipment_id": _col(p, "supporter_equipment_id"),
@@ -708,6 +740,35 @@ def ensure_player_defaults(uuid):
     DB.commit()
 
 
+def party_rows(uuid):
+    """ApiResponsePartyData[4] for party numbers 1-4, always complete.
+
+    The client hard-codes 4 party slots: PartyScene.awakeScene loops
+    partyNo=1..4 calling GetUnitParty/GetEquipmentParty/GetPartyName,
+    and GetUnitParty returns null for a missing party (or empty
+    character_list), which NREs awakeScene before EditPartyNameList is
+    filled and black-screens UIParty (UpdatePartyName NRE every frame).
+    Empty slots therefore still need a row with a name and 5 zero slots
+    (unit 0 = empty; UpdateParties/PartyScene filter unowned units)."""
+    by_num = {r["number"]: {"id": 0, "name": r["name"] or "", "number": r["number"],
+                            "unit_list": r["unit_list"] or "",
+                            "equipment_list": r["equipment_list"] or ""}
+              for r in DB.execute("SELECT * FROM parties WHERE uuid=? ORDER BY number", (uuid,))}
+    rows = [by_num.get(n, {"id": 0, "name": f"Party {n}", "number": n,
+                           "unit_list": "0,0,0,0,0", "equipment_list": "0,0,0,0,0"})
+            for n in (1, 2, 3, 4)]
+    for r in rows:
+        if not r["name"]:
+            r["name"] = f"Party {r['number']}"
+        # Normalize both CSVs to exactly 5 slots (0 = empty): stored
+        # parties may be shorter (e.g. starter party "1,2"), and the
+        # client pairs character_list/weapon_list by index.
+        for key in ("unit_list", "equipment_list"):
+            vals = [v.strip() for v in str(r[key]).split(",") if v.strip() != ""]
+            r[key] = ",".join((vals + ["0"] * 5)[:5])
+    return rows
+
+
 def grant_reward_id(uuid, reward_id):
     """Grant a master reward_id; returns ApiResponseRewardData list. -1/unknown = none."""
     out = []
@@ -784,11 +845,24 @@ class Handler(BaseHTTPRequestHandler):
             return {}
 
     def resp(self, ret, player=None, code=200, err=None, ret_raw=False):
-        # ApiResponseBase.ret is a string in the client: official API sends
-        # ret as a JSON-encoded string. Sending an object breaks envelope
-        # deserialization and the client silently drops `player` (Lv1/0/0
-        # on home). Master is the exception: ApiResponseMasterBase.ret is
-        # an object, so /master/bundle passes ret_raw=True.
+        # ret is a JSON OBJECT on the wire. Every ApiResponse*Base subclass
+        # hides ApiResponseBase.ret (string) with a typed ret object
+        # (ApiResponsePartyBase.ret: ApiResponseParty{parties}, etc.) and
+        # ApiRequest deserializes the whole envelope into that subclass
+        # (JsonUtility, JsonConvert only for ApiHome); the official master
+        # capture likewise has ret as an object (docs/client-flow-analysis
+        # -2026-12-21.md). Sending ret as a JSON string leaves the typed
+        # ret null: quest callback NREs on ret.quests (stage status never
+        # applied -> tutorial lock), UpdateParties(null) leaves the party
+        # dict empty (PartyScene/UIParty black screen), and player values
+        # are lost (Lv1/0/0, stamina 0/recovery 0). ret_raw is kept as a
+        # no-op for call-site compatibility.
+        # player must likewise always be the full player object on any
+        # response the client may apply: callbackConnectComplete calls
+        # UpdatePlayer(res.player) for every non-master success, so an
+        # empty {} player wipes exp/doller/dvs/stamina to defaults.
+        if player is None:
+            player = get_player_by_token(self.headers.get("API-TOKEN"))
         # Quest-flow debug log (request body + ret only; no tokens logged).
         if "/quest" in self.path:
             try:
@@ -798,8 +872,8 @@ class Handler(BaseHTTPRequestHandler):
                             f"ret={json.dumps(ret, ensure_ascii=False)[:4000]}\n")
             except Exception:
                 pass
-        wire_ret = ret if (ret_raw or ret is None) else json.dumps(ret, ensure_ascii=False)
-        self.send_json({"status": err or status_ok(), "player": player_obj(player) if player else {}, "ret": wire_ret}, code)
+        self.send_json({"status": err or status_ok(),
+                        "player": player_obj(player) if player else {}, "ret": ret}, code)
 
     def gm_auth(self):
         token_file = os.path.join(DATA, "gm_admin_token.txt")
@@ -956,10 +1030,9 @@ class Handler(BaseHTTPRequestHandler):
             ensure_player_defaults(p["uuid"])
             p = DB.execute("SELECT * FROM players WHERE uuid=?", (p["uuid"],)).fetchone()
             units = [unit_obj(r) for r in DB.execute("SELECT * FROM player_units WHERE uuid=?", (p["uuid"],))]
-            parties = [{"id": 0, "name": r["name"] or "", "number": r["number"],
-                        "unit_list": r["unit_list"] or "", "equipment_list": r["equipment_list"] or ""}
-                       for r in DB.execute("SELECT * FROM parties WHERE uuid=? ORDER BY number", (p["uuid"],))]
-            return self.resp({"units": units, "parties": parties}, p)
+            # CreatePlayer callback feeds ret.parties to UpdateParties;
+            # it must already contain all 4 slots (see party_rows).
+            return self.resp({"units": units, "parties": party_rows(p["uuid"])}, p)
 
         if path == "/apiext/check_exist_user":
             # Client SetUUID comes only from this response (ConnectUserCheck),
@@ -974,7 +1047,11 @@ class Handler(BaseHTTPRequestHandler):
             if p is None:
                 p = self._create_player(acc["email"], "可爱的你")
                 ensure_player_defaults(p["uuid"])
-            return self.resp({"uuid": p["uuid"]})
+                p = DB.execute("SELECT * FROM players WHERE uuid=?", (p["uuid"],)).fetchone()
+            # Full player object, not {}: callbackConnectComplete applies
+            # UpdatePlayer(res.player) on this success too, and {} would
+            # wipe exp/doller/dvs/stamina to defaults.
+            return self.resp({"uuid": p["uuid"]}, p)
 
         if path == "/api/join":
             acc = DB.execute("SELECT * FROM accounts WHERE habbit_token=?", (body.get("habbit_token") or "",)).fetchone()
@@ -1026,7 +1103,11 @@ class Handler(BaseHTTPRequestHandler):
             sub = "/".join(parts[4:])
             return self.player_api(p, sub, body, q)
 
-        return self.send_json({"status": status_err("E-404", "not found"), "player": {}, "ret": None}, 404)
+        # Include the token's player if any: an empty {} player applied
+        # by the client would wipe displayed exp/currency/stamina.
+        _p = get_player_by_token(self.headers.get("API-TOKEN"))
+        return self.send_json({"status": status_err("E-404", "not found"),
+                               "player": player_obj(_p) if _p else {}, "ret": None}, 404)
 
     def _create_player(self, email, name):
         for _ in range(10):
@@ -1108,21 +1189,7 @@ class Handler(BaseHTTPRequestHandler):
                 DB.commit()
             if self.command != "POST":
                 ensure_player_defaults(uuid)
-            by_num = {r["number"]: {"id": 0, "name": r["name"] or "", "number": r["number"],
-                     "unit_list": r["unit_list"] or "", "equipment_list": r["equipment_list"] or ""}
-                    for r in DB.execute("SELECT * FROM parties WHERE uuid=? ORDER BY number", (uuid,))}
-            # Client hard-codes 4 party slots (numbers 1-4); missing slots NRE-black the party UI.
-            rows = [by_num.get(n, {"id": 0, "name": f"Party {n}", "number": n,
-                                   "unit_list": "0,0,0,0,0", "equipment_list": "0,0,0,0,0"})
-                    for n in (1, 2, 3, 4)]
-            for r in rows:
-                if not r["name"]:
-                    r["name"] = f"Party {r['number']}"
-                if not r["unit_list"]:
-                    r["unit_list"] = "0,0,0,0,0"
-                if not r["equipment_list"]:
-                    r["equipment_list"] = "0,0,0,0,0"
-            return self.resp({"parties": rows}, p)
+            return self.resp({"parties": party_rows(uuid)}, p)
         if sub == "quest" and self.command != "POST":
             prog = {r["chapter_id"]: r["status"] for r in
                     DB.execute("SELECT * FROM quest_progress WHERE uuid=?", (uuid,))}
@@ -1747,7 +1814,7 @@ class Handler(BaseHTTPRequestHandler):
                 DB.commit()
                 p2 = DB.execute("SELECT * FROM players WHERE uuid=?", (uuid,)).fetchone()
                 level, exp = p2["level"], p2["exp"]
-                while exp >= level * 100 and level < 200:
+                while exp >= level * 100 and level < len(USER_EXP_TOTAL):
                     exp -= level * 100
                     level += 1
                 if (level, exp) != (p2["level"], p2["exp"]):
