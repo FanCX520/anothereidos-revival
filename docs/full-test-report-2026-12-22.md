@@ -33,3 +33,15 @@
 ## 待真机验证
 
 - 主界面 Lv/金币/龙脉石/体力；Party 退出不被空队伍挡；Quests 入口与战斗关出击；空白号新手；Scout 十连/Warehouse 崩溃是否复现（换设备/降画质）。
+
+## Limrun 轮追加（2026-12-22 下午，v1.3）
+
+- 主界面数值恢复：Lv.116、金币/龙脉石 9,999,999、体力 999/100、中央伙伴正常（lr-21-home.png）。launcher/api 地址分离 + player 永不为 null 修复生效，无通信错误。
+- Party 打开正常不黑屏；空队伍 2-4 仍弹 "You have a party with no units." 挡出击（已知）。
+- Scout 十连完整：圣诞 Pickup banner、票十连动画与 10 结果汇总正常（lr-41/45）。
+- 战斗关：队伍同名形态键冲突（Barboros/rashooni）+ 90001 无 BSP 资源曾致黑屏；换不同角色编成 7001,6001,6002,6003,6004 后战斗画面正常进入、结算到达（lr3-23/25，本局 LOSE）。
+- 空白号新手（mbtest03@ae.local）：注册登录、生日成年、取名 Tester、0-1 剧情可进（SKIP 跳选项）、结算奖励到达（龙脉石+1、Battle Record I×6、Draco 800），数值 100000→100800、30000→30001、体力 120/100（lr4-21/24/31/32）。
+- 邮件：GM 发邮件后客户端可见，Receive All 领取成功显示 Received，金币 9,999,999→10,012,344（lr4-39/40）。
+- Warehouse 打开正常，物品网格渲染完整（lr4-42）。
+- Interaction 送礼：角色列表与送礼页正常，Orange Gift Box 确认后请求到达服务端（POST unit/1/enhance_likability），但亲密度 UI 仍显示 0、礼盒数量未减——待修（lr4-44/45/47）。
+- 胜局结算：SW-20 用 Skip Ticket 扫荡，Result 三星胜局到达，奖励 Battle Record II×3、活动道具×25，服务端 quest/finish 到达（lr4-51/52）。注：顶栏体力扫荡后仍显示 939，未见扣减刷新。
