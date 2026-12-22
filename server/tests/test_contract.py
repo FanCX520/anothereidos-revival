@@ -55,10 +55,8 @@ def call_err(path, body):
 
 
 def register(email, pw):
-    import re as _re
-    cap = call("/register/captcha")
-    code = "".join(_re.findall(r">([A-Z0-9])</text>", cap["svg"]))
-    return call("/register", {"email": email, "password": pw, "captcha_id": cap["captcha_id"], "captcha": code})
+    # No auth_config.json in test tmp => Cap/PocketBase disabled, local mode.
+    return call("/register", {"email": email, "password": pw, "cap_token": "test"})
 
 
 def envelope(name, resp, ret_keys=None):
@@ -87,18 +85,14 @@ def main():
         check("unregistered login rejected with register hint",
               _code == 400 and "/register" in _err.get("error", ""), (_code, _err))
         _code, _err = call_err("/register", {"email": "bad-email", "password": "123456",
-                                             "captcha_id": "x", "captcha": "ABCDE"})
+                                             "cap_token": "x"})
         check("register bad email rejected", _code == 400, (_code, _err))
-        _cap = call("/register/captcha")
-        _code, _err = call_err("/register", {"email": "cap@test.local", "password": "123456",
-                                             "captcha_id": _cap["captcha_id"], "captcha": "WRONG"})
-        check("register bad captcha rejected", _code == 400, (_code, _err))
+        _code, _err = call_err("/register", {"email": "cap@test.local", "password": "123",
+                                             "cap_token": "x"})
+        check("register short password rejected", _code == 400, (_code, _err))
         register("contract@test.local", "contract-pw")
-        _cap = call("/register/captcha")
-        import re as _re2
-        _cc = "".join(_re2.findall(r">([A-Z0-9])</text>", _cap["svg"]))
         _code, _err = call_err("/register", {"email": "CONTRACT@test.local", "password": "contract-pw",
-                                             "captcha_id": _cap["captcha_id"], "captcha": _cc})
+                                             "cap_token": "test"})
         check("register duplicate email rejected (case-insensitive)", _code == 400, (_code, _err))
         login = call("/api/login", {"email": "contract@test.local", "password": "contract-pw"})
         check("login token", bool(login.get("token")), login)
