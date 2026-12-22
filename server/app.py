@@ -213,6 +213,7 @@ CREATE TABLE IF NOT EXISTS parties(uuid TEXT, number INT, name TEXT DEFAULT '', 
 CREATE TABLE IF NOT EXISTS player_piece_coins(uuid TEXT, rarity INT, amount INT DEFAULT 0, PRIMARY KEY(uuid,rarity));
 CREATE TABLE IF NOT EXISTS piece_shop_purchases(uuid TEXT, shop_id INT, count INT DEFAULT 0, PRIMARY KEY(uuid,shop_id));
 CREATE TABLE IF NOT EXISTS item_exchanges(uuid TEXT, event_id INT, sort INT, count INT DEFAULT 0, PRIMARY KEY(uuid,event_id,sort));
+CREATE TABLE IF NOT EXISTS friendships(uuid TEXT, friend_uuid TEXT, status INT DEFAULT 0, updated_at TEXT, PRIMARY KEY(uuid,friend_uuid));
 """)
 try:
     DB.execute("ALTER TABLE player_units ADD COLUMN like_val INT DEFAULT 0")
@@ -476,6 +477,116 @@ def unit_obj(r):
             "possession": r["possession"], "promotion_num": r["promotion_num"], "limit_break_num": r["limit_break_num"],
             "skill_levels": _norm_skill_levels(r["skill_levels"]), "favorite": r["favorite"], "like_status": like_status,
             "created_at": _norm_created_at(r["created_at"])}
+
+
+
+def _friend_unit_obj(uuid, unit_id):
+    """ApiResponseFriendUnit for a player's partner/supporter UnitID."""
+    row = None
+    if safe_int(unit_id):
+        row = DB.execute("SELECT * FROM player_units WHERE uuid=? AND unit_id=?",
+                         (uuid, safe_int(unit_id))).fetchone()
+    if row is None:
+        row = DB.execute("SELECT * FROM player_units WHERE uuid=? ORDER BY id LIMIT 1",
+                         (uuid,)).fetchone()
+    if row is None:
+        return {"id": 0, "unit_id": 0, "art_set_id": 0, "like": 0, "like_status": 0,
+                "exp": 0, "bonds": 0, "possession": 0, "promotion_num": 0,
+                "limit_break_num": 0, "skill_levels": "1,1,1", "set_skill": 0}
+    u = unit_obj(row)
+    return {"id": u["id"], "unit_id": u["unit_id"], "art_set_id": u["art_set_id"],
+            "like": u["like"], "like_status": u["like_status"], "exp": u["exp"],
+            "bonds": u["bonds"], "possession": u["possession"],
+            "promotion_num": u["promotion_num"],
+            "limit_break_num": u["limit_break_num"],
+            "skill_levels": u["skill_levels"], "set_skill": 0}
+
+
+def _friend_equipment_obj(p):
+    """ApiResponseFriendEquipment for supporter_equipment_id (row id)."""
+    row = None
+    eq_id = _col(p, "supporter_equipment_id")
+    if safe_int(eq_id):
+        row = DB.execute("SELECT * FROM player_equipments WHERE uuid=? AND id=?",
+                         (p["uuid"], safe_int(eq_id))).fetchone()
+    if row is None:
+        row = DB.execute("SELECT * FROM player_equipments WHERE uuid=? ORDER BY id LIMIT 1",
+                         (p["uuid"],)).fetchone()
+    if row is None:
+        return {"id": 0, "master_equipment_id": 0, "group_id": 0, "rarity": 0,
+                "limit_break_num": 0, "experience": 0, "level": 0, "skill_level": 0}
+    e = equipment_obj(row)
+    return {"id": e["id"], "master_equipment_id": e["master_equipment_id"],
+            "group_id": e["group_id"], "rarity": e["rarity"],
+            "limit_break_num": e["limit_break_num"], "experience": e["experience"],
+            "level": e["level"], "skill_level": _col(row, "skill_level", 1)}
+
+
+def _friend_status(uuid, friend_uuid):
+    r = DB.execute("SELECT status FROM friendships WHERE uuid=? AND friend_uuid=?",
+                   (uuid, friend_uuid)).fetchone()
+    return r["status"] if r else 0
+
+
+def _friend_player_obj(p):
+    """ApiResponseFriendPlayer (DiffableCs field-for-field)."""
+    cnt = DB.execute("SELECT COUNT(*) c FROM player_units WHERE uuid=?",
+                     (p["uuid"],)).fetchone()["c"]
+    return {"uuid": p["uuid"], "name": p["name"] or "", "level": p["level"],
+            "partner_id": _col(p, "partner_id"), "supporter_id": _col(p, "supporter_id"),
+            "players_comment": _col(p, "players_comment", ""), "unit_count": cnt,
+            "last_login": p["last_login"] or "", "created_at": p["created_at"] or "",
+            "partner": _friend_unit_obj(p["uuid"], _col(p, "partner_id")),
+            "supporter": _friend_unit_obj(p["uuid"], _col(p, "supporter_id")),
+            "supporter_equipment": _friend_equipment_obj(p)}
+
+
+def friend_list_obj(uuid):
+    """ApiResponseFriendData[]: union of outgoing/incoming relations.
+    status: 1=follow, 2=block (ApiFriendUpdate constants); remove deletes."""
+    others = {r["friend_uuid"] for r in DB.execute(
+        "SELECT friend_uuid FROM friendships WHERE uuid=?", (uuid,))}
+    others |= {r["uuid"] for r in DB.execute(
+        "SELECT uuid FROM friendships WHERE friend_uuid=?", (uuid,))}
+    out = []
+    for other in sorted(others):
+        op = DB.execute("SELECT * FROM players WHERE uuid=?", (other,)).fetchone()
+        if op is None:
+            continue
+        out.append({"friend_uuid": other,
+                    "status_to_another": _friend_status(uuid, other),
+                    "status_from_another": _friend_status(other, uuid),
+                    "last_support_time": "1970-01-01 00:00:00",
+                    "player": _friend_player_obj(op)})
+    return out
+
+
+def recommended_player_obj(uuid, op):
+    """ApiResponseRecommendedPlayerData (friend/find + supporter list)."""
+    return {"uuid": op["uuid"], "name": op["name"] or "", "level": op["level"],
+            "partner_id": _col(op, "partner_id"), "supporter_id": _col(op, "supporter_id"),
+            "supporter_equipment_id": _col(op, "supporter_equipment_id"),
+            "last_login": op["last_login"] or "", "created_at": op["created_at"] or "",
+            "supporter": _friend_unit_obj(op["uuid"], _col(op, "supporter_id")),
+            "supporter_equipment": _friend_equipment_obj(op),
+            "partner": _friend_unit_obj(op["uuid"], _col(op, "partner_id")),
+            "friend_info": {"friend_uuid": op["uuid"],
+                            "status_to_another": _friend_status(uuid, op["uuid"]),
+                            "status_from_another": _friend_status(op["uuid"], uuid),
+                            "last_support_time": "1970-01-01 00:00:00"}}
+
+
+def recommended_players_obj(uuid, limit=20):
+    rows = DB.execute("SELECT * FROM players WHERE uuid!=? ORDER BY last_login DESC LIMIT ?",
+                      (uuid, limit * 2)).fetchall()
+    out = []
+    for op in rows:
+        if _friend_status(uuid, op["uuid"]) == 2:  # blocked by me: never recommend
+            continue
+        out.append(recommended_player_obj(uuid, op))
+        if len(out) >= limit:
+            break
+    return out
 
 
 def grant_typed(uuid, item_type, item_id, amount):
@@ -763,15 +874,12 @@ def party_rows(uuid):
                             "unit_list": r["unit_list"] or "",
                             "equipment_list": r["equipment_list"] or ""}
               for r in DB.execute("SELECT * FROM parties WHERE uuid=? ORDER BY number", (uuid,))}
-    # Only return parties that actually have units: returning empty
-    # slots 2-4 makes the client block leaving Party ("You have a
-    # party with no units."). The earlier black screen was ret=null,
-    # not missing slots. Always keep at least party 1.
-    rows = [by_num[n] for n in sorted(by_num)
-            if any(v.strip() not in ("", "0") for v in str(by_num[n]["unit_list"]).split(","))]
-    if not rows:
-        rows = [by_num.get(1, {"id": 0, "name": "Party 1", "number": 1,
-                                "unit_list": "0,0,0,0,0", "equipment_list": "0,0,0,0,0"})]
+    # Client hard-codes 4 slots (see docstring): missing rows NRE and
+    # black-screen Party (verified on device 2026-12-22: 4 rows open,
+    # 1 row black). Always return 1-4, empty slots as zero CSVs.
+    rows = [by_num.get(n, {"id": 0, "name": f"Party {n}", "number": n,
+                            "unit_list": "0,0,0,0,0", "equipment_list": "0,0,0,0,0"})
+            for n in (1, 2, 3, 4)]
     for r in rows:
         if not r["name"]:
             r["name"] = f"Party {r['number']}"
@@ -1358,7 +1466,7 @@ class Handler(BaseHTTPRequestHandler):
         if sub == "lang":
             return self.resp({}, p)
         if sub == "friend":
-            return self.resp({"friends": []}, p)
+            return self.resp({"friends": friend_list_obj(uuid)}, p)
         if sub == "product":
             return self.resp({"products": [], "subscription_info": [], "shops": []}, p)
         if sub == "unit/exstills":
@@ -1428,10 +1536,40 @@ class Handler(BaseHTTPRequestHandler):
                 equips_out.append(equipment_obj(r))
             return self.resp({"equipments": equips_out, "items": items_out}, p)
         # ---- shape-correct stubs for remaining known client sub-paths ----
-        if sub in ("friend/find", "supporter/recommendation"):
-            return self.resp({"recommended_players": []}, p)
+        if sub == "friend/find":
+            # ApiFriendSearch.SendParamater={target_uuid}; empty target
+            # falls back to recommendations so the screen is never blank
+            # on a small private server.
+            target = str(body.get("target_uuid") or "").strip()
+            if target and target != uuid:
+                op = DB.execute("SELECT * FROM players WHERE uuid=?", (target,)).fetchone()
+                found = [recommended_player_obj(uuid, op)] if op else []
+                return self.resp({"recommended_players": found}, p)
+            return self.resp({"recommended_players": recommended_players_obj(uuid)}, p)
+        if sub == "supporter/recommendation":
+            return self.resp({"recommended_players": recommended_players_obj(uuid)}, p)
         if sub == "friend/update_status":
-            return self.resp({"friends": []}, p)
+            # ApiFriendUpdate.SendParameter={others:[{uuid,status}]}
+            # status 1=follow, 0=remove, 2=block.
+            for ent in body.get("others") or []:
+                if not isinstance(ent, dict):
+                    continue
+                other = str(ent.get("uuid") or "").strip()
+                st = safe_int(ent.get("status"), -1)
+                if not other or other == uuid or st not in (0, 1, 2):
+                    continue
+                if DB.execute("SELECT 1 FROM players WHERE uuid=?", (other,)).fetchone() is None:
+                    continue
+                if st == 0:
+                    DB.execute("DELETE FROM friendships WHERE uuid=? AND friend_uuid=?",
+                               (uuid, other))
+                else:
+                    DB.execute("INSERT INTO friendships(uuid,friend_uuid,status,updated_at) "
+                               "VALUES(?,?,?,?) ON CONFLICT(uuid,friend_uuid) "
+                               "DO UPDATE SET status=excluded.status, updated_at=excluded.updated_at",
+                               (uuid, other, st, now()))
+            DB.commit()
+            return self.resp({"friends": friend_list_obj(uuid)}, p)
         if sub == "habxbit_token":
             return self.resp({"token": ""}, p)
         if sub == "unit/set_favorite":
