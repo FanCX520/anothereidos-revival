@@ -986,6 +986,25 @@ class Handler(BaseHTTPRequestHandler):
         # empty {} player wipes exp/doller/dvs/stamina to defaults.
         if player is None:
             player = get_player_by_token(self.headers.get("API-TOKEN"))
+        # Only ApiHome is parsed with Newtonsoft (IsUseJsonConvert=true);
+        # every other envelope goes through JsonUtility, which yields a
+        # player object with uuid/token set but numeric fields zeroed
+        # (device: Lv1/doller0/dvs0/stamina recovery_time=0, partner
+        # missing) and callbackConnectComplete then calls
+        # UpdatePlayer(res.player), wiping the correct values home had
+        # just synced (item/quest/unit GETs run after home). Official
+        # master capture sends "player":null and UpdatePlayer(null) is
+        # a no-op (cbz at entry), so send the full player only on the
+        # sync points (join/check/create/home/root update) and null
+        # elsewhere.
+        _path = urlparse(self.path).path
+        _sync = (_path in ("/api/join", "/apiext/check_exist_user",
+                           "/api/player/create")
+                 or _path.endswith("/home")
+                 or (_path.startswith("/api/player/")
+                     and _path.count("/") == 3))
+        if not _sync:
+            player = None
         # Quest-flow debug log (request body + ret only; no tokens logged).
         if "/quest" in self.path:
             try:
@@ -995,7 +1014,7 @@ class Handler(BaseHTTPRequestHandler):
                             f"ret={json.dumps(ret, ensure_ascii=False)[:4000]}\n")
             except Exception:
                 pass
-        self.send_json({"player": player_obj(player) if player else {},
+        self.send_json({"player": player_obj(player) if player else None,
                         "status": err or status_ok(), "ret": ret}, code)
 
     def gm_auth(self):
