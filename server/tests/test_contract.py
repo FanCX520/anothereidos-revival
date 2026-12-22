@@ -643,6 +643,138 @@ def main():
                    {"others": [{"uuid": uuid2, "status": 0}]}, token)
         check("remove clears relation",
               all(f["friend_uuid"] != uuid2 for f in rem["ret"]["friends"]), rem["ret"])
+        # ---- 2026-12-22 pressure-B additions ----
+        # empty parties 2-4 posted by the client are stored filled
+        # (official DB shape; client blocks sortie on any empty slot)
+        call(f"/api/player/{uuid}/party",
+             {"parties": [{"number": n, "name": f"party{n}", "unit_list": "",
+                           "equipment_list": ""} for n in (2, 3, 4)]}, token)
+        _pall = call(f"/api/player/{uuid}/party", None, token)["ret"]["parties"]
+        check("party empty slots 2-4 filled, 4 rows official shape",
+              [x["number"] for x in _pall] == [1, 2, 3, 4]
+              and all(x["unit_list"] and "0" not in x["unit_list"].split(",")
+                      for x in _pall), _pall)
+        # @cc catalog gap aliased to base sprite in served master
+        _arts = {a["pixel_art"] for a in master["ret"]["master_unit_arts"]}
+        check("master @cc alias (sinbad/sauner base, no InvalidKey names)",
+              not ({"sinbadknight@cc", "sinbadthief@cc", "saunerbeast@cc"} & _arts)
+              and {"sinbadknight", "sinbadthief", "saunerbeast"} <= _arts,
+              sorted(a for a in _arts if "sinbad" in a or "sauner" in a))
+        # login bonus: fresh account grants square 1 once, sheet of 30,
+        # second join same day grants nothing; lang echoes
+        login_lb = call("/api/login", {"email": "contract-lb@test.local", "password": "pw-lb"})
+        join_lb = call("/api/join", {"uuid": "", "lang": "zh",
+                                     "habbit_token": login_lb["token"]})
+        _sheet = join_lb["ret"]["login_sheets"][0]["login_sheet"]
+        check("login bonus day1 grant + 30-square sheet + lang echo",
+              len(_sheet) == 30 and _sheet[0]["acquired"] == 1
+              and _sheet[1]["acquired"] == 0
+              and len(join_lb["ret"]["login_bonus_items"]) >= 1
+              and join_lb["player"]["lang"] == "zh"
+              and join_lb["player"]["invalid_expiring"] is None,
+              (join_lb["ret"]["login_bonus_items"], _sheet[:2]))
+        login_lb2 = call("/api/login", {"email": "contract-lb@test.local", "password": "pw-lb"})
+        join_lb2 = call("/api/join", {"uuid": "", "lang": "zh",
+                                      "habbit_token": login_lb2["token"]})
+        check("login bonus not re-granted same day",
+              join_lb2["ret"]["login_bonus_items"] == []
+              and join_lb2["ret"]["acquired_login_bonus"] == []
+              and join_lb2["ret"]["login_sheets"][0]["login_sheet"][0]["acquired"] == 1,
+              join_lb2["ret"]["login_bonus_items"])
+        # product list: category-1 stone packs + shops, ids only
+        prod = call(f"/api/player/{uuid}/product", {}, token)["ret"]
+        check("product lists stone-pack ids + shop ids",
+              len(prod["products"]) == 12 and 101 in prod["products"]
+              and len(prod["shops"]) == 6
+              and all(isinstance(i, int) for i in prod["products"] + prod["shops"]),
+              prod)
+        # scout STONE cost deducts 4/draw (official detail)
+        _dvs_g0 = int(call(f"/api/player/{uuid}/home", {}, token)["player"]["dvs"])
+        gacha2 = call(f"/api/player/{uuid}/wgacha/execute",
+                      {"group_id": x10_group["id"], "detail_number": 2,
+                       "cost_type": "STONE"}, token)
+        check("scout x10 STONE deducts 40 dvs",
+              int(gacha2["player"]["dvs"]) == _dvs_g0 - 40,
+              (_dvs_g0, gacha2["player"]["dvs"]))
+        # stamina recovery + sweep deduction + exstills + pieceCoin []
+        import time as _time
+        _ch_cost = next(c for c in master["ret"]["master_chapters"]
+                        if (c.get("stamina") or 0) > 0)
+        _db = _sq.connect(os.path.join(tmp, "data", "ae.db"), timeout=30)
+        _db.execute("UPDATE players SET stamina=50, stamina_ts=? WHERE uuid=?",
+                    (int(_time.time() * 1000) - 360000 * 10, uuid))
+        _db.execute("INSERT INTO player_items(uuid,item_id,qty) VALUES(?,?,5) "
+                    "ON CONFLICT(uuid,item_id) DO UPDATE SET qty=5", (uuid, 30))
+        _db.execute("INSERT INTO player_items(uuid,item_id,qty) VALUES(?,?,1) "
+                    "ON CONFLICT(uuid,item_id) DO UPDATE SET qty=1", (uuid, 3001))
+        _db.commit()
+        _db.close()
+        check("stamina recovers 1 per 6min below cap",
+              call(f"/api/player/{uuid}/home", {}, token)["player"]["stamina"] == 60)
+        _db = _sq.connect(os.path.join(tmp, "data", "ae.db"), timeout=30)
+        _db.execute("UPDATE players SET stamina=500, stamina_ts=? WHERE uuid=?",
+                    (int(_time.time() * 1000), uuid))
+        _db.commit()
+        _db.close()
+        sweep = call(f"/api/player/{uuid}/quest/finish",
+                     {"data": {"chapter_id": _ch_cost["id"], "win_flag": 1,
+                               "damage_flag": 0, "dead_flag": 0, "party_num": 1,
+                               "item_id": 30, "count": 1}}, token)
+        _ticket_left = next((i["qty"] for i in
+                             call(f"/api/player/{uuid}/item", None, token)["ret"]["items"]
+                             if i["item_id"] == 30), 0)
+        check("sweep deducts stamina cost + skip ticket",
+              sweep["player"]["stamina"] == 500 - _ch_cost["stamina"]
+              and _ticket_left == 4,
+              (sweep["player"]["stamina"], _ch_cost["stamina"], _ticket_left))
+        ex = call(f"/api/player/{uuid}/unit/exstills", {}, token)["ret"]["unit_exstills"]
+        check("unit/exstills unlocks owned exchange-item still",
+              any(e["unit_id"] == 1 and e["still_no"] == 20 for e in ex), ex[:3])
+        # Interaction CG lock reads ONLY this list (UpdateLock ->
+        # GetStillOpenData(StillGID) by still_no): intimacy stills
+        # (favorite_id, like>=100) and chapter stills must be in it,
+        # not just exchange-item stills (2026-12-22 E line).
+        _db = _sq.connect(os.path.join(tmp, "data", "ae.db"), timeout=30)
+        for _uid, _like in ((1006, 100), (4012, 99)):
+            _db.execute("DELETE FROM player_units WHERE uuid=? AND unit_id=?",
+                        (uuid, _uid))
+            _db.execute("INSERT INTO player_units(uuid,unit_id,possession,like_val,created_at) "
+                        "VALUES(?,?,1,?,'2026-12-22 00:00:00')",
+                        (uuid, _uid, _like))
+        _db.execute("INSERT INTO quest_progress(uuid,chapter_id,status) VALUES(?,?,5) "
+                    "ON CONFLICT(uuid,chapter_id) DO UPDATE SET status=5",
+                    (uuid, 1010035))
+        _db.execute("INSERT INTO player_items(uuid,item_id,qty) VALUES(?,?,5) "
+                    "ON CONFLICT(uuid,item_id) DO UPDATE SET qty=5", (uuid, 126001))
+        _db.commit()
+        _db.close()
+        ex2 = call(f"/api/player/{uuid}/unit/exstills", {}, token)["ret"]["unit_exstills"]
+        _exset = {(e["unit_id"], e["still_no"]) for e in ex2}
+        check("unit/exstills unlocks intimacy-100 still (Archer 1006/1)",
+              (1006, 1) in _exset, ex2[:3])
+        check("unit/exstills keeps like-99 still locked (Alec 4012/1)",
+              (4012, 1) not in _exset, ex2[:3])
+        check("unit/exstills unlocks cleared-chapter still (Gaia 1/50)",
+              (1, 50) in _exset, ex2[:3])
+        _archer = next(u for u in call(f"/api/player/{uuid}/unit", None, token)["ret"]["units"]
+                       if u["unit_id"] == 1006)
+        _gift = call(f"/api/player/{uuid}/unit/enhance_likability2",
+                     {"data": [{"id": _archer["id"],
+                                "use_items": [{"item_id": 126001, "qty": 1}]}]},
+                     token)["ret"]
+        check("enhance_likability returns unit_exstills (ApiResponsePresent)",
+              any(e["unit_id"] == 1006 and e["still_no"] == 1
+                  for e in _gift.get("unit_exstills") or []), _gift)
+        _db = _sq.connect(os.path.join(tmp, "data", "ae.db"), timeout=30)
+        _db.execute("UPDATE player_piece_coins SET amount=0 WHERE uuid=?", (uuid,))
+        _db.commit()
+        _db.close()
+        check("pieceCoin [] when no balance (official shape)",
+              call(f"/api/player/{uuid}/home", {}, token)["player"]["pieceCoin"] == [])
+        _db = _sq.connect(os.path.join(tmp, "data", "ae.db"), timeout=30)
+        _db.execute("UPDATE player_piece_coins SET amount=100 WHERE uuid=?", (uuid,))
+        _db.commit()
+        _db.close()
         # shape stubs do not 500
         for sub, keys in (("friend/find", ["recommended_players"]),
                           ("supporter/recommendation", ["recommended_players"]),
