@@ -318,7 +318,7 @@ def audit(action, detail):
 def status_ok():
     return {"status": 200, "error": "", "servertime": int(time.time() * 1000), "apierr": "0",
             "maintenance": 0, "versions": {"App": APP_VERSION, "addressables": {"target": "addressable_01", "version": "2"}},
-            "request_uninstall": False}
+            "request_uninstall": 0}
 
 
 def status_err(code="E-0001-01", msg=""):
@@ -363,19 +363,23 @@ def player_obj(p):
     # GM-set levels may have exp=0, so send threshold(level)+remainder.
     level = max(1, min(safe_int(p["level"], 1), len(USER_EXP_TOTAL)))
     total_exp = USER_EXP_TOTAL[level - 1] + max(0, safe_int(p["exp"]))
+    # Field order matters for the client's JsonUtility envelope parse
+    # (Newtonsoft is used for only one response type; see ApiRequest
+    # Post MoveNext): uuid/token applied on device but exp-onward did
+    # not (home Lv1/0/0, stamina formula with recovery_time=0), so
+    # int/string fields go first and long/ulong/array fields last.
+    # recovery_time is epoch MILLISECONDS (CommonScene.updateStamina).
     return {"uuid": p["uuid"], "token": p["token"] or "", "name": p["name"] or "", "hero_name": p["hero_name"] or "",
-            # recovery_time is epoch MILLISECONDS: CommonScene.updateStamina
-            # computes (GetServerTimeAtMilliseconds() - recovery_time)
-            # // 360000 and adds that to stamina. Seconds/0 here inflated
-            # displayed stamina to ~4,994,185 on 2026-12-22.
-            "level": p["level"], "exp": total_exp, "stamina": p["stamina"],
-            "recovery_time": int(time.time() * 1000),
-            "doller": p["doller"], "dvs": p["dvs"], "dvs_payment": 0,
-            "partner_id": _col(p, "partner_id"), "partner_rank": _col(p, "partner_rank"),
-            "supporter_id": _col(p, "supporter_id"), "supporter_equipment_id": _col(p, "supporter_equipment_id"),
+            "level": p["level"], "stamina": p["stamina"], "doller": p["doller"],
+            "partner_rank": _col(p, "partner_rank"),
+            "supporter_equipment_id": _col(p, "supporter_equipment_id"),
             "players_comment": _col(p, "players_comment", ""), "last_login": p["last_login"] or "",
             "invalid": 0, "msg": "", "created_at": p["created_at"] or "", "debug_time_shift_sec": 0,
-            "bg_image": _col(p, "bg_image"), "pieceCoin": piece_coins_obj(p["uuid"])}
+            "bg_image": _col(p, "bg_image"),
+            "exp": total_exp, "recovery_time": int(time.time() * 1000),
+            "dvs": p["dvs"], "dvs_payment": 0,
+            "partner_id": _col(p, "partner_id"), "supporter_id": _col(p, "supporter_id"),
+            "pieceCoin": piece_coins_obj(p["uuid"])}
 
 
 def get_player_by_token(token):
@@ -872,8 +876,8 @@ class Handler(BaseHTTPRequestHandler):
                             f"ret={json.dumps(ret, ensure_ascii=False)[:4000]}\n")
             except Exception:
                 pass
-        self.send_json({"status": err or status_ok(),
-                        "player": player_obj(player) if player else {}, "ret": ret}, code)
+        self.send_json({"player": player_obj(player) if player else {},
+                        "status": err or status_ok(), "ret": ret}, code)
 
     def gm_auth(self):
         token_file = os.path.join(DATA, "gm_admin_token.txt")
