@@ -1297,12 +1297,11 @@ class Handler(BaseHTTPRequestHandler):
             platform = "StandaloneWindows64" if "StandaloneWindows64" in path else "Android"
             return self.serve_bundle(path.rsplit("/", 1)[-1], platform)
         if path in ("/addressable/catalog_2.9.4.hash", "/addressable/catalog_2.9.4.bin"):
-            # Direct to Cloudflare R2 bucket; keep 192 traffic for API only.
-            self.send_response(302)
-            self.send_header("Location", "https://pub-38dbe19f8ef54ca9a1c509ed3497afec.r2.dev/anothereidos/client/" + path.rsplit("/", 1)[-1])
-            self.send_header("Content-Length", "0")
-            self.end_headers()
-            return
+            # Serve catalog directly: 302->R2 stalls for some clients
+            # (Limrun 2026-12-22 stuck at disclaimer retrying bin).
+            fname = path.rsplit("/", 1)[-1]
+            ctype = "text/plain" if fname.endswith(".hash") else "application/octet-stream"
+            return self.serve_file(os.path.join(DATA, fname), ctype)
         if path == "/addressable/win/catalog_2.9.4.hash":
             return self.serve_file(os.path.join(DATA, "catalog_win_2.9.4.hash"), "text/plain")
         if path == "/addressable/win/catalog_2.9.4.bin":
@@ -1470,7 +1469,7 @@ class Handler(BaseHTTPRequestHandler):
             uuid = secrets.token_urlsafe(6)[:8]
             try:
                 DB.execute("INSERT INTO players(uuid,email,name,hero_name,doller,dvs,token,created_at,last_login) VALUES(?,?,?,?,?,?,?,?,?)",
-                           (uuid, email, name, name, 100000, 30000, secrets.token_hex(16), now(), now()))
+                           (uuid, email, name, name, 100000, 10000, secrets.token_hex(16), now(), now()))
                 DB.commit()
                 return DB.execute("SELECT * FROM players WHERE uuid=?", (uuid,)).fetchone()
             except sqlite3.IntegrityError:
