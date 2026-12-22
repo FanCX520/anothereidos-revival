@@ -376,9 +376,14 @@ def player_obj(p):
             "players_comment": _col(p, "players_comment", ""), "last_login": p["last_login"] or "",
             "invalid": 0, "msg": "", "created_at": p["created_at"] or "", "debug_time_shift_sec": 0,
             "bg_image": _col(p, "bg_image"),
-            "exp": total_exp, "recovery_time": int(time.time() * 1000),
-            "dvs": p["dvs"], "dvs_payment": 0,
-            "partner_id": _col(p, "partner_id"), "supporter_id": _col(p, "supporter_id"),
+            # long/ulong fields as strings: JsonUtility has no long
+            # support and device evidence shows exp-onward values never
+            # applied (Lv1/0/0 after field reorder); string form is
+            # accepted by Newtonsoft (ApiHome) and skipped cleanly by
+            # JsonUtility instead of aborting the player object.
+            "exp": str(total_exp), "recovery_time": str(int(time.time() * 1000)),
+            "dvs": str(p["dvs"]), "dvs_payment": "0",
+            "partner_id": str(_col(p, "partner_id")), "supporter_id": str(_col(p, "supporter_id")),
             "pieceCoin": piece_coins_obj(p["uuid"])}
 
 
@@ -758,9 +763,15 @@ def party_rows(uuid):
                             "unit_list": r["unit_list"] or "",
                             "equipment_list": r["equipment_list"] or ""}
               for r in DB.execute("SELECT * FROM parties WHERE uuid=? ORDER BY number", (uuid,))}
-    rows = [by_num.get(n, {"id": 0, "name": f"Party {n}", "number": n,
-                           "unit_list": "0,0,0,0,0", "equipment_list": "0,0,0,0,0"})
-            for n in (1, 2, 3, 4)]
+    # Only return parties that actually have units: returning empty
+    # slots 2-4 makes the client block leaving Party ("You have a
+    # party with no units."). The earlier black screen was ret=null,
+    # not missing slots. Always keep at least party 1.
+    rows = [by_num[n] for n in sorted(by_num)
+            if any(v.strip() not in ("", "0") for v in str(by_num[n]["unit_list"]).split(","))]
+    if not rows:
+        rows = [by_num.get(1, {"id": 0, "name": "Party 1", "number": 1,
+                                "unit_list": "0,0,0,0,0", "equipment_list": "0,0,0,0,0"})]
     for r in rows:
         if not r["name"]:
             r["name"] = f"Party {r['number']}"
