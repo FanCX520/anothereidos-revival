@@ -1901,9 +1901,15 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def serve_bundle(self, fname, platform="Android"):
-        """Resources use original logic: catalog points at official CDN, client caches locally.
-        No server proxy cache. This route only answers legacy clients."""
-        return self.send_json({"error": "bundles served by official CDN via catalog"}, 410)
+        """Direct proxy via Cloudflare: 302 to R2 edge mirror. No server disk cache."""
+        if "/" in fname or ".." in fname or platform not in ("Android", "StandaloneWindows64"):
+            return self.send_json({"error": "bad name"}, 400)
+        if platform != "Android":
+            return self.send_json({"error": "windows bundles via official CDN"}, 410)
+        self.send_response(302)
+        self.send_header("Location", "https://pub-38dbe19f8ef54ca9a1c509ed3497afec.r2.dev/anothereidos/cdn/bundles/" + fname)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
     def evict_cache(self, cache_dir):
         cap = int(os.environ.get("AE_CACHE_MB", "400")) * 1024 * 1024
         files = []
