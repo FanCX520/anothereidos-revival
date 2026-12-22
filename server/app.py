@@ -25,6 +25,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
 BASE = os.path.dirname(os.path.abspath(__file__))
+import sys as _sys
+if BASE not in _sys.path: _sys.path.insert(0, BASE)
 DATA = os.path.join(BASE, "data")
 MASTER_PATH = os.path.join(BASE, "master-bundle.json")
 PORT = int(os.environ.get("AE_PORT", "2088"))
@@ -1146,7 +1148,60 @@ def master_with_announcements(host):
 
 
 _RATE={}
-_CAPTCHA={}
+# --- Lightweight open-source auth: PocketBase (single binary, SQLite) ---
+# + TryCap/capd PoW captcha. Config in data/auth_config.json (600, not in
+# git): {pb_url,pb_admin_email,pb_admin_password,cap_url,cap_site_key,
+# cap_secret}. Absent config => local-only (contract tests / fallback).
+# Game client /api/login shape unchanged; legacy sha256 accounts lazily
+# migrate to PocketBase on first successful login.
+_AUTH_CFG=None
+_PB_TOKEN={"v":"","exp":0}
+def auth_cfg():
+    global _AUTH_CFG
+    if _AUTH_CFG is None:
+        try: _AUTH_CFG=json.load(open(os.path.join(DATA,"auth_config.json")))
+        except Exception: _AUTH_CFG={}
+    return _AUTH_CFG
+def _http_json(url, body=None, headers=None, timeout=8):
+    import urllib.request as _u
+    req=_u.Request(url, data=json.dumps(body).encode() if body is not None else None,
+        headers={"Content-Type":"application/json",**(headers or {})},
+        method="POST" if body is not None else "GET")
+    try:
+        with _u.urlopen(req,timeout=timeout) as r:
+            return r.status, json.loads(r.read() or b"{}")
+    except Exception as e:
+        try: return e.code, json.loads(e.read() or b"{}")
+        except Exception: return 0, {}
+def _pb_super_token(cfg):
+    if _PB_TOKEN["v"] and _PB_TOKEN["exp"]>time.time(): return _PB_TOKEN["v"]
+    code,d=_http_json(cfg["pb_url"]+"/api/collections/_superusers/auth-with-password",
+        {"identity":cfg["pb_admin_email"],"password":cfg["pb_admin_password"]})
+    if code==200 and d.get("token"):
+        _PB_TOKEN["v"]=d["token"]; _PB_TOKEN["exp"]=time.time()+3600; return d["token"]
+    return ""
+def pb_auth(email,pw):
+    cfg=auth_cfg()
+    if not cfg.get("pb_url"): return None
+    code,d=_http_json(cfg["pb_url"]+"/api/collections/users/auth-with-password",
+        {"identity":email,"password":pw})
+    return code==200
+def pb_create(email,pw):
+    cfg=auth_cfg()
+    if not cfg.get("pb_url"): return True
+    tok=_pb_super_token(cfg)
+    if not tok: return False
+    code,d=_http_json(cfg["pb_url"]+"/api/collections/users/records",
+        {"email":email,"password":pw,"passwordConfirm":pw},
+        {"Authorization":tok})
+    return code in (200,201) or "already exists" in json.dumps(d) or code==400 and "email" in json.dumps(d)
+def cap_verify(token):
+    cfg=auth_cfg()
+    if not cfg.get("cap_url"): return True
+    if not token: return False
+    code,d=_http_json(f"{cfg['cap_url']}/{cfg['cap_site_key']}/siteverify",
+        {"secret":cfg["cap_secret"],"response":token,"action":"register"})
+    return code==200 and d.get("success") is True
 def rate_ok(key, limit, window):
     import time as _t
     nowt=_t.time(); lst=[t for t in _RATE.get(key,[]) if nowt-t<window]
@@ -1203,7 +1258,9 @@ class Handler(BaseHTTPRequestHandler):
                 remaining -= len(chunk)
             return {"__too_large__": True}
         try:
-            data = json.loads(self.rfile.read(n) or b"{}")
+            raw = self.rfile.read(n) or b"{}"
+            self._raw_body = raw
+            data = json.loads(raw)
             return data if isinstance(data, dict) else {}
         except Exception:
             return {}
@@ -1347,18 +1404,28 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/register" and self.command == "GET":
             page=REGISTER_HTML.encode()
             self.send_response(200); self.send_header("Content-Type","text/html; charset=utf-8"); self.send_header("Content-Length",str(len(page))); self.end_headers(); self.wfile.write(page); return
-        if path == "/register/captcha" and self.command == "GET":
-            import random as _r, time as _t
-            if not rate_ok(f"cap:{self.client_address[0]}",30,600):
-                return self.send_json({"error":"验证码刷新太频繁，稍后再试"},429)
-            for _k in [k for k,v in _CAPTCHA.items() if v[1]<_t.time()]:
-                _CAPTCHA.pop(_k,None)
-            code="".join(_r.choice("ABCDEFGHJKLMNPQRSTUVWXYZ23456789") for _ in range(5))
-            cid=secrets.token_hex(8); _CAPTCHA[cid]=(code,_t.time()+300)
-            texts="".join(f"<text x='{15+i*28}' y='{32+_r.randint(-5,5)}' font-size='30' fill='{_r.choice(['#7df','#fd7','#7f7','#f9f'])}' transform='rotate({_r.randint(-18,18)} {15+i*28} 30)'>{c}</text>" for i,c in enumerate(code))
-            lines="".join(f"<line x1='{_r.randint(0,160)}' y1='{_r.randint(0,45)}' x2='{_r.randint(0,160)}' y2='{_r.randint(0,45)}' stroke='#888'/>" for _ in range(6))
-            svg=f"<svg xmlns='http://www.w3.org/2000/svg' width='160' height='45'><rect width='160' height='45' fill='#222'/>{lines}{texts}</svg>"
-            return self.send_json({"captcha_id":cid,"svg":svg})
+        if path.startswith("/cap/"):
+            # Proxy Cap widget calls to local capd (public via AE port).
+            cfg=auth_cfg()
+            if not cfg.get("cap_url"): return self.send_json({"error":"cap not configured"},503)
+            import urllib.request as _u, urllib.error as _ue
+            sub=path[len("/cap/"):]
+            url=f"{cfg['cap_url']}/{cfg['cap_site_key']}/{sub}"
+            raw=self._raw_body if hasattr(self,"_raw_body") else b""
+            req=_u.Request(url,data=raw if self.command=="POST" else None,
+                headers={"Content-Type":self.headers.get("Content-Type","application/json"),
+                         "X-Forwarded-For":self.client_address[0]},
+                method=self.command)
+            try:
+                with _u.urlopen(req,timeout=15) as r:
+                    data=r.read(); code=r.status; ctype=r.headers.get("Content-Type","application/json")
+            except _ue.HTTPError as e:
+                data=e.read(); code=e.code; ctype=e.headers.get("Content-Type","application/json") if e.headers else "application/json"
+            except Exception:
+                return self.send_json({"error":"cap unavailable"},502)
+            self.send_response(code); self.send_header("Content-Type",ctype)
+            self.send_header("Content-Length",str(len(data))); self.end_headers()
+            self.wfile.write(data); return
         if path == "/register" and self.command == "POST":
             import re as _re, time as _t
             email=(body.get("email") or "").strip().lower(); pw=body.get("password") or ""
@@ -1366,15 +1433,16 @@ class Handler(BaseHTTPRequestHandler):
             if not _re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$",email) or len(email)>128:
                 return self.send_json({"error":"邮箱格式不对"},400)
             if len(pw)<6 or len(pw)>128: return self.send_json({"error":"密码需6-128位"},400)
-            ent=_CAPTCHA.pop(body.get("captcha_id") or "",None)
-            if not ent or ent[1]<_t.time() or (body.get("captcha") or "").strip().upper()!=ent[0]:
+            if not cap_verify(body.get("cap_token") or ""):
                 if not rate_ok(f"capfail:{ip}",10,600):
-                    return self.send_json({"error":"验证码失败次数过多，10分钟后再试"},429)
-                return self.send_json({"error":"验证码不对，刷新重试"},400)
+                    return self.send_json({"error":"验证失败次数过多，10分钟后再试"},429)
+                return self.send_json({"error":"人机验证未通过，刷新重试"},400)
             if not rate_ok(f"reg:{ip}",5,3600):
                 return self.send_json({"error":"注册太频繁，稍后再试"},429)
             if DB.execute("SELECT 1 FROM accounts WHERE email=? COLLATE NOCASE",(email,)).fetchone():
                 return self.send_json({"error":"邮箱已注册，直接登录游戏"},400)
+            if not pb_create(email,pw):
+                return self.send_json({"error":"注册服务暂不可用，稍后再试"},502)
             DB.execute("INSERT INTO accounts VALUES(?,?,?)",(email,hashlib.sha256(pw.encode()).hexdigest(),secrets.token_hex(16)))
             DB.commit(); return self.send_json({"ok":True})
         # ---------- GM ----------
@@ -1419,7 +1487,13 @@ class Handler(BaseHTTPRequestHandler):
             ip=self.client_address[0]
             row = DB.execute("SELECT * FROM accounts WHERE email=? COLLATE NOCASE", (email,)).fetchone()
             h = hashlib.sha256(pw.encode()).hexdigest()
-            if row is None:
+            if pb_auth(email,pw):
+                if row is None:
+                    DB.execute("INSERT INTO accounts VALUES(?,?,?)",(email,h,secrets.token_hex(16))); DB.commit()
+                    row = DB.execute("SELECT * FROM accounts WHERE email=? COLLATE NOCASE", (email,)).fetchone()
+            elif row is not None and row["pass_hash"] == h:
+                pb_create(email,pw)  # lazy-migrate legacy account to PocketBase
+            elif row is None:
                 if not rate_ok(f"fail:{ip}:{email}",10,600):
                     return self.send_json({"status": status_err(), "player": {}, "ret": None, "token": "", "error": "too many attempts"}, 429)
                 return self.send_json({"status": status_err(), "player": {}, "ret": None, "token": "", "error": "未注册，请先打开网页注册 /register (not registered)"}, 400)
@@ -1427,11 +1501,10 @@ class Handler(BaseHTTPRequestHandler):
                 if not rate_ok(f"fail:{ip}:{email}",10,600):
                     return self.send_json({"status": status_err(), "player": {}, "ret": None, "token": "", "error": "too many attempts"}, 429)
                 return self.send_json({"status": status_err(), "player": {}, "ret": None, "token": "", "error": "bad password"}, 400)
-            else:
-                # Rotate habbit_token on each login (old token stops working).
-                tok = secrets.token_hex(16)
-                DB.execute("UPDATE accounts SET habbit_token=? WHERE email=?", (tok, email))
-                DB.commit()
+            # Rotate habbit_token on each login (old token stops working).
+            tok = secrets.token_hex(16)
+            DB.execute("UPDATE accounts SET habbit_token=? WHERE email=?", (tok, email))
+            DB.commit()
             return self.send_json({"status": status_ok(), "player": {}, "ret": None, "token": tok, "error": ""})
 
         if path == "/api/player/create":
@@ -2589,15 +2662,19 @@ class Handler(BaseHTTPRequestHandler):
 
 
 REGISTER_HTML = """<!DOCTYPE html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AnotherEidos 私服注册</title>
-<style>body{font-family:sans-serif;background:#111;color:#eee;margin:24px}input,button{display:block;margin:10px 0;padding:10px;width:280px;max-width:90%}button{background:#c9a227;border:0;font-weight:bold}</style></head>
+<style>body{font-family:sans-serif;background:#111;color:#eee;margin:24px}input,button{display:block;margin:10px 0;padding:10px;width:280px;max-width:90%}button{background:#c9a227;border:0;font-weight:bold}</style>
+<script src="https://cdn.jsdelivr.net/npm/cap-widget@0.1.69"></script></head>
 <body><h2>AnotherEidos 私服注册</h2><p>注册成功后在游戏里用相同邮箱密码登录，送10000龙脉石。</p>
 <input id="email" placeholder="邮箱"><input id="pw" type="password" placeholder="密码（至少6位）">
-<div id="cap"></div><input id="code" placeholder="验证码"><button onclick="loadCap()">刷新验证码</button>
+<cap-widget id="cap" data-cap-api-endpoint="/cap/" data-cap-action="register"></cap-widget>
 <button onclick="reg()">注册</button><div id="msg"></div>
-<script>let cid='';
-async function loadCap(){let r=await fetch('/register/captcha');let d=await r.json();cid=d.captcha_id;document.getElementById('cap').innerHTML=d.svg}
-async function reg(){let r=await fetch('/register',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email:document.getElementById('email').value,password:document.getElementById('pw').value,captcha_id:cid,captcha:document.getElementById('code').value})});let d=await r.json();document.getElementById('msg').textContent=d.ok?'注册成功，去游戏登录吧！':d.error;if(!d.ok)loadCap()}
-loadCap();</script></body></html>"""
+<script>let capToken='';
+document.getElementById('cap').addEventListener('solve',e=>{capToken=e.detail.token});
+async function reg(){if(!capToken){document.getElementById('msg').textContent='请先完成人机验证';return}
+ let r=await fetch('/register',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email:document.getElementById('email').value,password:document.getElementById('pw').value,cap_token:capToken})});
+ let d=await r.json();document.getElementById('msg').textContent=d.ok?'注册成功，去游戏登录吧！':d.error;
+ if(!d.ok){capToken='';document.getElementById('cap').reset&&document.getElementById('cap').reset()}}
+</script></body></html>"""
 
 
 GM_HTML = """<!DOCTYPE html><html lang="zh"><head><meta charset="utf-8"><title>AnotherEidos GM</title>
