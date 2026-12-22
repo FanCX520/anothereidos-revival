@@ -36,7 +36,14 @@ def call(path, body=None, token=None):
                  "User-Agent": "ANADOS/5.21.0 test", **({"API-TOKEN": token} if token else {})},
         method="POST" if body is not None else "GET")
     with urllib.request.urlopen(req, timeout=30) as r:
-        return json.loads(r.read())
+        resp = json.loads(r.read())
+    # Wire ret must be a JSON object (typed ApiResponse*Base.ret), never a
+    # JSON string: a string leaves the client's typed ret null (quest
+    # callback NRE, empty party dict, player values lost).
+    if isinstance(resp.get("ret"), str):
+        check(f"ret is object not string ({path})", False, resp["ret"][:200])
+        resp["ret"] = json.loads(resp["ret"])
+    return resp
 
 
 def envelope(name, resp, ret_keys=None):
@@ -79,8 +86,20 @@ def main():
               bool(join["player"]["hero_name"])
               and join["player"]["hero_name"] == join["player"]["name"], join["player"])
         check("join partner/supporter defaults set",
-              join["player"]["partner_id"] > 0 and join["player"]["supporter_id"] > 0
+              int(join["player"]["partner_id"]) > 0 and int(join["player"]["supporter_id"]) > 0
               and join["player"]["partner_rank"] >= 1, join["player"])
+        check("check_exist_user player is full object (not {} wipe)",
+              chk["player"].get("uuid") == chk["ret"]["uuid"]
+              and chk["player"].get("doller", 0) > 0, chk["player"])
+        # recovery_time is epoch milliseconds (client updateStamina:
+        # (serverTimeMs - recovery_time)//360000 added to stamina).
+        _now_ms = int(time.time() * 1000)
+        check("player recovery_time is epoch ms",
+              abs(int(join["player"]["recovery_time"]) - _now_ms) < 120_000,
+              (int(join["player"]["recovery_time"]), _now_ms))
+        check("join ret is object with login_sheets list",
+              isinstance(join["ret"], dict) and isinstance(join["ret"]["login_sheets"], list),
+              type(join["ret"]))
 
         master = envelope("master/bundle", call("/master/bundle", {"groups": [1001]}, token),
                           ["master_units", "master_chapters", "master_world_gacha_housings"])
@@ -100,14 +119,22 @@ def main():
             (u for u in call(f"/api/player/{uuid}/unit", None, token)["ret"]["units"]
              if u["unit_id"] in (1, 2, 3, 4, 5)), key=lambda u: u["unit_id"])]
         default_party = next((x for x in party["ret"]["parties"] if x["number"] == 1), None)
-        check("default party number=1 with starter UnitIDs CSV",
+        check("default party number=1 with starter UnitIDs CSV (padded to 5 slots)",
               default_party is not None
-              and default_party["unit_list"] == ",".join(str(i) for i in starter_rows),
+              and default_party["unit_list"]
+              == ",".join(str(i) for i in (starter_rows + [0] * 5)[:5]),
               party["ret"])
+        _parties = party["ret"]["parties"]
+        check("party get returns 4 slots, named with 5-slot CSVs",
+              [x["number"] for x in _parties] == [1, 2, 3, 4]
+              and all(x["name"] for x in _parties)
+              and all(len(x["unit_list"].split(",")) == 5 for x in _parties)
+              and all(len(x["equipment_list"].split(",")) == 5 for x in _parties),
+              _parties)
         check("partner/supporter = first starter UnitID",
-              join["player"]["partner_id"] == starter_rows[0]
-              and join["player"]["supporter_id"] == starter_rows[0],
-              (join["player"]["partner_id"], starter_rows))
+              int(join["player"]["partner_id"]) == starter_rows[0]
+              and int(join["player"]["supporter_id"]) == starter_rows[0],
+              (int(join["player"]["partner_id"]), starter_rows))
         units_now = call(f"/api/player/{uuid}/unit", None, token)["ret"]["units"]
         art_ids = {a["art_set_id"] for a in master["ret"]["master_unit_arts"]}
         check("unit art_set_id real (non-zero, in master_unit_arts) + skill_levels parseable",
@@ -122,7 +149,7 @@ def main():
         party2 = call(f"/api/player/{uuid}/party", None, token)
         check("party update persisted",
               party2["ret"]["parties"][0]["name"] == "contract"
-              and party2["ret"]["parties"][0]["unit_list"] == "1,2", party2["ret"])
+              and party2["ret"]["parties"][0]["unit_list"] == "1,2,0,0,0", party2["ret"])
 
         qlist = envelope("quest list", call(f"/api/player/{uuid}/quest", None, token), ["quests"])
         qmap = {q["chapter_id"]: q["status"] for q in qlist["ret"]["quests"]}
@@ -143,7 +170,7 @@ def main():
               start["ret"]["quest"][0]["chapter_id"] == chapter_id, start["ret"])
         check("quest start status OPEN=2 (StageStatus enum)",
               start["ret"]["quest"][0]["status"] == 2, start["ret"]["quest"])
-        dvs_before = join["player"]["dvs"]
+        dvs_before = int(join["player"]["dvs"])
         end = envelope("battle end", call(
             f"/api/player/{uuid}/quest/end",
             {"data": {"chapter_id": chapter_id, "win_flag": 1, "damage_flag": 0,
@@ -315,11 +342,11 @@ def main():
         check("gm mail send", mail_res.get("ok") is True, mail_res)
         mails = call(f"/api/player/{uuid}/mail/list", {}, token)["ret"]["mails"]
         check("mail list shows gm mail", len(mails) == 1 and mails[0]["items"][0]["qty"] == 7, mails)
-        dvs0 = call(f"/api/player/{uuid}/home", {}, token)["player"]["dvs"]
+        dvs0 = int(call(f"/api/player/{uuid}/home", {}, token)["player"]["dvs"])
         recv = envelope("mail recieve", call(f"/api/player/{uuid}/mail/recieve",
                                              {"ids": [mails[0]["id"]]}, token), ["items"])
-        check("mail recieve grants dvs", recv["player"]["dvs"] == dvs0 + 7,
-              (dvs0, recv["player"]["dvs"]))
+        check("mail recieve grants dvs", int(recv["player"]["dvs"]) == dvs0 + 7,
+              (dvs0, int(recv["player"]["dvs"])))
         # auth + robustness
         try:
             call(f"/api/player/{uuid}/home", {}, "wrong-token")
@@ -344,7 +371,7 @@ def main():
         check("create grants starter units", len(created["ret"]["units"]) >= 1, created["ret"])
         check("create hero_name/partner defaults + party unit_list filled",
               created["player"]["hero_name"] == "newbie"
-              and created["player"]["partner_id"] > 0
+              and int(created["player"]["partner_id"]) > 0
               and created["ret"]["parties"][0]["number"] == 1
               and bool(created["ret"]["parties"][0]["unit_list"]), created)
         # old player with empty defaults gets them backfilled on next join,
@@ -361,8 +388,8 @@ def main():
         token = join3["player"]["token"]
         party3 = call(f"/api/player/{uuid}/party", None, token)["ret"]["parties"]
         check("old player defaults backfilled on join",
-              bool(join3["player"]["hero_name"]) and join3["player"]["partner_id"] > 0
-              and join3["player"]["supporter_id"] > 0
+              bool(join3["player"]["hero_name"]) and int(join3["player"]["partner_id"]) > 0
+              and int(join3["player"]["supporter_id"]) > 0
               and party3[0]["number"] == 1 and bool(party3[0]["unit_list"]),
               (join3["player"], party3))
         call(f"/api/player/{uuid}/party",
@@ -373,7 +400,7 @@ def main():
         token = join4["player"]["token"]
         party4 = call(f"/api/player/{uuid}/party", None, token)["ret"]["parties"]
         check("custom party not overwritten by backfill",
-              party4[0]["name"] == "mine" and party4[0]["unit_list"] == "2,1", party4)
+              party4[0]["name"] == "mine" and party4[0]["unit_list"] == "2,1,0,0,0", party4)
         # account owning only non-starter units still gets partner default
         _db = _sq.connect(os.path.join(tmp, "data", "ae.db"), timeout=30)
         _db.execute("DELETE FROM player_units WHERE uuid=? AND unit_id IN (1,2,3,4,5)", (uuid,))
@@ -386,9 +413,9 @@ def main():
         join5 = call("/api/join", {"uuid": uuid, "lang": "zh", "habbit_token": login5["token"]})
         token = join5["player"]["token"]
         check("partner fallback to first owned unit row",
-              join5["player"]["partner_id"] == _first
-              and join5["player"]["supporter_id"] == _first,
-              (join5["player"]["partner_id"], _first))
+              int(join5["player"]["partner_id"]) == _first
+              and int(join5["player"]["supporter_id"]) == _first,
+              (int(join5["player"]["partner_id"]), _first))
         # legacy quest status migration: old builds stored 0=started,
         # 1/2/3=stars; startup must map to StageStatus 2/3/4/5 exactly once
         proc.terminate()
@@ -571,6 +598,51 @@ def main():
             f"/api/player/{uuid}/unit/set_art",
             {"data": [{"id": 3001, "art_set_id": _art}]}, token), ["units"])
         check("set_art persists art_set_id", sa["ret"]["units"][0]["art_set_id"] == _art, sa["ret"])
+        # friend system (P2): second account -> find -> follow -> list
+        # -> block -> remove, shapes per ApiResponseFriend*/Recommended*.
+        login2 = call("/api/login", {"email": "contract2@test.local", "password": "pw2"})
+        join2 = call("/api/join", {"uuid": "", "lang": "zh", "habbit_token": login2["token"]})
+        uuid2 = join2["player"]["uuid"]
+        found = envelope("friend/find by target_uuid", call(
+            f"/api/player/{uuid}/friend/find", {"target_uuid": uuid2}, token),
+            ["recommended_players"])
+        _fp = found["ret"]["recommended_players"]
+        check("friend/find returns target with supporter/partner/friend_info",
+              len(_fp) == 1 and _fp[0]["uuid"] == uuid2
+              and _fp[0]["supporter"]["unit_id"] > 0
+              and _fp[0]["friend_info"]["status_to_another"] == 0, _fp)
+        rec = envelope("supporter/recommendation", call(
+            f"/api/player/{uuid}/supporter/recommendation", {}, token),
+            ["recommended_players"])
+        check("recommendation includes other player, not self",
+              any(r["uuid"] == uuid2 for r in rec["ret"]["recommended_players"])
+              and all(r["uuid"] != uuid for r in rec["ret"]["recommended_players"]),
+              rec["ret"])
+        upd = envelope("friend/update_status follow", call(
+            f"/api/player/{uuid}/friend/update_status",
+            {"others": [{"uuid": uuid2, "status": 1}]}, token), ["friends"])
+        check("follow persists in returned friends",
+              any(f["friend_uuid"] == uuid2 and f["status_to_another"] == 1
+                  and f["player"]["uuid"] == uuid2
+                  and f["player"]["unit_count"] > 0 for f in upd["ret"]["friends"]),
+              upd["ret"])
+        flist = envelope("friend list after follow", call(
+            f"/api/player/{uuid}/friend", {}, token), ["friends"])
+        check("friend list shows followed player",
+              any(f["friend_uuid"] == uuid2 and f["status_to_another"] == 1
+                  for f in flist["ret"]["friends"]), flist["ret"])
+        blk = call(f"/api/player/{uuid}/friend/update_status",
+                   {"others": [{"uuid": uuid2, "status": 2}]}, token)
+        check("block persists and hides from recommendations",
+              any(f["friend_uuid"] == uuid2 and f["status_to_another"] == 2
+                  for f in blk["ret"]["friends"])
+              and all(r["uuid"] != uuid2 for r in call(
+                  f"/api/player/{uuid}/supporter/recommendation", {}, token
+              )["ret"]["recommended_players"]), blk["ret"])
+        rem = call(f"/api/player/{uuid}/friend/update_status",
+                   {"others": [{"uuid": uuid2, "status": 0}]}, token)
+        check("remove clears relation",
+              all(f["friend_uuid"] != uuid2 for f in rem["ret"]["friends"]), rem["ret"])
         # shape stubs do not 500
         for sub, keys in (("friend/find", ["recommended_players"]),
                           ("supporter/recommendation", ["recommended_players"]),
