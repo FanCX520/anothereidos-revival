@@ -1595,9 +1595,11 @@ class Handler(BaseHTTPRequestHandler):
             # grants likability = param2 (master gift items carry 4) or 10,
             # capped at 100; consumed items are deducted for real.
             entries = body.get("data") or [body]
+            if isinstance(entries, dict):
+                entries = [entries]
             _m = re.fullmatch(r"unit/(\d+)/enhance_likability", sub)
             if _m and isinstance(entries, list) and entries and isinstance(entries[0], dict) and not entries[0].get("unit_id") and not entries[0].get("id"):
-                entries = [dict(entries[0], unit_id=int(_m.group(1)))]
+                entries = [dict(entries[0], id=int(_m.group(1)))]
             units_out, items_out = [], []
             for ent in entries:
                 if not isinstance(ent, dict):
