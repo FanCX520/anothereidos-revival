@@ -862,35 +862,23 @@ def ensure_player_defaults(uuid):
 
 
 def party_rows(uuid):
-    """ApiResponsePartyData[4] for party numbers 1-4, always complete.
-
-    The client hard-codes 4 party slots: PartyScene.awakeScene loops
-    partyNo=1..4 calling GetUnitParty/GetEquipmentParty/GetPartyName,
-    and GetUnitParty returns null for a missing party (or empty
-    character_list), which NREs awakeScene before EditPartyNameList is
-    filled and black-screens UIParty (UpdatePartyName NRE every frame).
-    Empty slots therefore still need a row with a name and 5 zero slots
-    (unit 0 = empty; UpdateParties/PartyScene filter unowned units)."""
-    by_num = {r["number"]: {"id": 0, "name": r["name"] or "", "number": r["number"],
-                            "unit_list": r["unit_list"] or "",
-                            "equipment_list": r["equipment_list"] or ""}
-              for r in DB.execute("SELECT * FROM parties WHERE uuid=? ORDER BY number", (uuid,))}
-    # Client hard-codes 4 slots (see docstring): missing rows NRE and
-    # black-screen Party (verified on device 2026-12-22: 4 rows open,
-    # 1 row black). Always return 1-4, empty slots as zero CSVs.
-    rows = [by_num.get(n, {"id": 0, "name": f"Party {n}", "number": n,
-                            "unit_list": "0,0,0,0,0", "equipment_list": "0,0,0,0,0"})
+    """ApiResponsePartyData[4], official shape (capture 2026-12-22):
+    every row name=partyN, unit_list = owned UnitIDs CSV (no zero
+    padding), equipment_list "" when none. Empty parties carry the
+    partner unit ("1" officially) -- zero-filled CSVs NRE in
+    CheckConnectUpdateParty on sortie for new players."""
+    prow = DB.execute("SELECT partner_id FROM players WHERE uuid=?", (uuid,)).fetchone()
+    fallback = str(prow["partner_id"]) if prow and prow["partner_id"] else "1"
+    by_num = {}
+    for r in DB.execute("SELECT * FROM parties WHERE uuid=? ORDER BY number", (uuid,)):
+        units = [v.strip() for v in str(r["unit_list"] or "").split(",") if v.strip() not in ("", "0")]
+        equips = [v.strip() for v in str(r["equipment_list"] or "").split(",") if v.strip() not in ("", "0")]
+        by_num[r["number"]] = {"name": r["name"] or f"party{r['number']}", "number": r["number"],
+                               "unit_list": ",".join(units) or fallback,
+                               "equipment_list": ",".join(equips)}
+    return [by_num.get(n, {"name": f"party{n}", "number": n,
+                            "unit_list": fallback, "equipment_list": ""})
             for n in (1, 2, 3, 4)]
-    for r in rows:
-        if not r["name"]:
-            r["name"] = f"Party {r['number']}"
-        # Normalize both CSVs to exactly 5 slots (0 = empty): stored
-        # parties may be shorter (e.g. starter party "1,2"), and the
-        # client pairs character_list/weapon_list by index.
-        for key in ("unit_list", "equipment_list"):
-            vals = [v.strip() for v in str(r[key]).split(",") if v.strip() != ""]
-            r[key] = ",".join((vals + ["0"] * 5)[:5])
-    return rows
 
 
 def grant_reward_id(uuid, reward_id):
@@ -1601,12 +1589,15 @@ class Handler(BaseHTTPRequestHandler):
                 row = DB.execute("SELECT * FROM player_equipments WHERE id=?", (row["id"],)).fetchone()
                 return self.resp({"equipments": [equipment_obj(row)]}, p)
             return self.resp({"equipments": []}, p)
-        if sub in ("unit/enhance_likability2", "enhance_likability"):
+        if sub in ("unit/enhance_likability2", "enhance_likability") or re.fullmatch(r"unit/\d+/enhance_likability", sub):
             # Gift/likability: accept exp_up-style {data:[{id,use_items}]}
             # plus flat {id|unit_id, item_id, qty} variants. Each gift item
             # grants likability = param2 (master gift items carry 4) or 10,
             # capped at 100; consumed items are deducted for real.
             entries = body.get("data") or [body]
+            _m = re.fullmatch(r"unit/(\d+)/enhance_likability", sub)
+            if _m and isinstance(entries, list) and entries and isinstance(entries[0], dict) and not entries[0].get("unit_id") and not entries[0].get("id"):
+                entries = [dict(entries[0], unit_id=int(_m.group(1)))]
             units_out, items_out = [], []
             for ent in entries:
                 if not isinstance(ent, dict):
